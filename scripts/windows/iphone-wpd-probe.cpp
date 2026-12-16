@@ -6,6 +6,7 @@
 #include <PortableDeviceApi.h>
 #include <PortableDevice.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <unordered_map>
+#include <mutex>
 
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
@@ -384,30 +386,141 @@ struct Candidate {
 
 using Index = std::unordered_map<std::wstring, std::vector<Candidate>>;
 
+struct ObjectMetadata {
+    std::wstring name;
+    std::wstring original;
+    GUID type{};
+    bool hasType = false;
+
+    void merge(IPortableDeviceValues* values) {
+        if (auto value = read_string(values, WPD_OBJECT_NAME); !value.empty()) name = std::move(value);
+        if (auto value = read_string(values, WPD_OBJECT_ORIGINAL_FILE_NAME); !value.empty()) original = std::move(value);
+        GUID value{};
+        if (SUCCEEDED(values->GetGuidValue(WPD_OBJECT_CONTENT_TYPE, &value))) {
+            type = value;
+            hasType = true;
+        }
+    }
+};
+
+class MetadataCallback : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+    IPortableDevicePropertiesBulkCallback, Microsoft::WRL::FtmBase> {
+public:
+    MetadataCallback() : done(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+    ~MetadataCallback() { if (done) CloseHandle(done); }
+
+    STDMETHODIMP OnStart(REFGUID) noexcept override { return S_OK; }
+    STDMETHODIMP OnProgress(REFGUID, IPortableDeviceValuesCollection* collection) noexcept override {
+        try {
+            std::lock_guard lock(mutex);
+            DWORD count = 0;
+            winrt::check_hresult(collection->GetCount(&count));
+            for (DWORD i = 0; i < count; ++i) {
+                ComPtr<IPortableDeviceValues> values;
+                winrt::check_hresult(collection->GetAt(i, values.GetAddressOf()));
+                const auto id = read_string(values.Get(), WPD_OBJECT_ID);
+                if (!id.empty()) objects[id].merge(values.Get());
+            }
+            return S_OK;
+        } catch (...) {
+            return winrt::to_hresult();
+        }
+    }
+
+    STDMETHODIMP OnEnd(REFGUID, HRESULT status) noexcept override {
+        std::lock_guard lock(mutex);
+        result = status;
+        SetEvent(done);
+        return S_OK;
+    }
+
+    HANDLE done{};
+    HRESULT result = E_PENDING;
+    std::mutex mutex;
+    std::unordered_map<std::wstring, ObjectMetadata> objects;
+};
+
+static bool unsupported(HRESULT hr) {
+    return hr == E_NOTIMPL || hr == HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+}
+
+static std::vector<ObjectMetadata> metadata_page(IPortableDeviceProperties* properties,
+    ComPtr<IPortableDevicePropertiesBulk>& bulk, IPortableDeviceKeyCollection* keys,
+    const std::vector<std::wstring>& page) {
+    if (bulk) {
+        json_stage("reading a batch of camera object names through WPD");
+        auto ids = create<IPortableDevicePropVariantCollection>(CLSID_PortableDevicePropVariantCollection);
+        for (const auto& id : page) {
+            PROPVARIANT value{};
+            winrt::check_hresult(InitPropVariantFromString(id.c_str(), &value));
+            const auto hr = ids->Add(&value);
+            PropVariantClear(&value);
+            winrt::check_hresult(hr);
+        }
+        auto callback = Microsoft::WRL::Make<MetadataCallback>();
+        if (!callback || !callback->done) throw std::runtime_error("Could not initialize the Windows metadata callback.");
+        GUID context{};
+        auto hr = bulk->QueueGetValuesByObjectList(ids.Get(), keys, callback.Get(), &context);
+        if (SUCCEEDED(hr)) hr = bulk->Start(context);
+        if (SUCCEEDED(hr)) {
+            if (WaitForSingleObject(callback->done, 25'000) != WAIT_OBJECT_0)
+                winrt::throw_hresult(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+            std::lock_guard lock(callback->mutex);
+            hr = callback->result;
+        }
+        if (!unsupported(hr)) {
+            winrt::check_hresult(hr);
+            std::vector<ObjectMetadata> result;
+            std::lock_guard lock(callback->mutex);
+            for (const auto& id : page) {
+                auto found = callback->objects.find(id);
+                if (found == callback->objects.end())
+                    throw std::runtime_error("Windows returned an incomplete batch of camera metadata.");
+                result.push_back(std::move(found->second));
+            }
+            return result;
+        }
+        bulk.Reset();
+    }
+
+    json_stage("reading camera object names individually through WPD");
+    std::vector<ObjectMetadata> result;
+    for (const auto& id : page) {
+        ComPtr<IPortableDeviceValues> values;
+        winrt::check_hresult(properties->GetValues(id.c_str(), keys, values.GetAddressOf()));
+        result.emplace_back().merge(values.Get());
+    }
+    return result;
+}
+
 static void index_folder(IPortableDeviceContent* content, IPortableDeviceProperties* properties,
-    IPortableDeviceKeyCollection* keys, const wchar_t* parent, Index& index, int depth) {
-    json_stage("listing camera objects through WPD");
+    ComPtr<IPortableDevicePropertiesBulk>& bulk, IPortableDeviceKeyCollection* keys,
+    IPortableDeviceKeyCollection* sizeKey, const wchar_t* parent, Index& index, int depth) {
     auto list = children(content, parent);
     for (;;) {
-        const auto page = next(list.Get(), 64);
+        json_stage("listing camera objects through WPD");
+        const auto page = next(list.Get(), 32);
         if (page.empty()) break;
-        json_stage("reading camera object metadata through WPD");
-        for (const auto& id : page) {
-            ComPtr<IPortableDeviceValues> values;
-            winrt::check_hresult(properties->GetValues(id.c_str(), keys, values.GetAddressOf()));
-            GUID type{};
-            winrt::check_hresult(values->GetGuidValue(WPD_OBJECT_CONTENT_TYPE, &type));
-            if (IsEqualGUID(type, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT) ||
-                IsEqualGUID(type, WPD_CONTENT_TYPE_FOLDER)) {
+        const auto metadata = metadata_page(properties, bulk, keys, page);
+        for (size_t i = 0; i < page.size(); ++i) {
+            const auto& id = page[i];
+            const auto& item = metadata[i];
+            if (!item.hasType) throw std::runtime_error("Windows did not return the camera object type.");
+            if (IsEqualGUID(item.type, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT) ||
+                IsEqualGUID(item.type, WPD_CONTENT_TYPE_FOLDER)) {
                 if (depth == 0) throw std::runtime_error("Windows returned an unexpected camera folder depth.");
-                index_folder(content, properties, keys, id.c_str(), index, depth - 1);
+                index_folder(content, properties, bulk, keys, sizeKey, id.c_str(), index, depth - 1);
                 continue;
             }
 
-            auto name = lower(read_string(values.Get(), WPD_OBJECT_ORIGINAL_FILE_NAME));
-            if (name.empty()) name = lower(read_string(values.Get(), WPD_OBJECT_NAME));
+            const auto name = lower(item.original.empty() ? item.name : item.original);
+            if (name.empty()) throw std::runtime_error("Windows did not return a camera filename.");
             auto found = index.find(name);
             if (found == index.end()) continue;
+            json_stage("checking the size of a matching camera file");
+            ComPtr<IPortableDeviceValues> values;
+            winrt::check_hresult(properties->GetValues(id.c_str(), sizeKey, values.GetAddressOf()));
             ULONGLONG size{};
             winrt::check_hresult(values->GetUnsignedLargeIntegerValue(WPD_OBJECT_SIZE, &size));
             found->second.push_back({id, size});
@@ -443,9 +556,13 @@ static void run_delete(const std::wstring& serial) {
     ComPtr<IPortableDeviceResources> resources;
     winrt::check_hresult(content->Transfer(resources.GetAddressOf()));
     auto keys = create<IPortableDeviceKeyCollection>(CLSID_PortableDeviceKeyCollection);
-    for (const auto& key : {WPD_OBJECT_CONTENT_TYPE, WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_NAME, WPD_OBJECT_SIZE})
+    for (const auto& key : {WPD_OBJECT_CONTENT_TYPE, WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_NAME})
         winrt::check_hresult(keys->Add(key));
-    index_folder(content.Get(), props.Get(), keys.Get(), WPD_DEVICE_OBJECT_ID, index, 3);
+    auto sizeKey = create<IPortableDeviceKeyCollection>(CLSID_PortableDeviceKeyCollection);
+    winrt::check_hresult(sizeKey->Add(WPD_OBJECT_SIZE));
+    ComPtr<IPortableDevicePropertiesBulk> bulk;
+    props.As(&bulk);
+    index_folder(content.Get(), props.Get(), bulk, keys.Get(), sizeKey.Get(), WPD_DEVICE_OBJECT_ID, index, 3);
 
     for (size_t i = 0; i < targets.size(); ++i) {
         const auto& target = targets[i];
