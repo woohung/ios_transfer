@@ -353,11 +353,11 @@ export function App(): JSX.Element {
     try {
       const result = await window.ios.deleteAssets([...selected]);
       setDeleteOpen(false);
-      setSelected(new Set());
-      // The index changed on the main side; re-read it rather than guess.
+      // Keep any items Windows could not delete selected.
       const fresh = await window.ios.getAssets();
       assetsRef.current = fresh;
       byIdRef.current = new Map(fresh.map((a) => [a.id, a]));
+      setSelected((previous) => new Set([...previous].filter((id) => byIdRef.current.has(id))));
       setVersion((v) => v + 1);
       if (result.failed > 0) {
         const lines = result.errors.map((e) => e.name + ': ' + e.message);

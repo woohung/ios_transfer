@@ -10,6 +10,7 @@ import { loadMetadata, scanLibrary, summarize } from './library/scanner';
 import { ThumbnailService } from './library/thumbnails';
 import { DurationService } from './library/duration';
 import { expandSelection, TransferJob } from './library/transfer';
+import { deleteFromPhotos } from './library/delete';
 import { CreationTimeWriter } from './library/filetimes';
 import { loadBounds, loadSettings, saveBounds, saveSettings } from './settings';
 import type {
@@ -409,42 +410,47 @@ function registerIpc(): void {
     return { path: target, reused: false };
   });
 
-  /**
-   * Deletes originals from the device.
-   *
-   * Irreversible and guarded in the UI. Note this unlinks the file only — the
-   * Photos database still holds the asset, and with iCloud Photos enabled the
-   * item may be re-downloaded. The renderer says so before asking to confirm.
-   */
+  let deleting = false;
   ipcMain.handle('assets:delete', async (_event, assetIds: string[]) => {
-    if (!session) throw new Error('No device connected.');
-    const targets = assetIds
+    const device = session;
+    if (!device) throw new Error('No device connected.');
+    if (deleting) throw new Error('Deletion is already in progress.');
+    if (device.info.connectionType !== 'USB') throw new Error('Connect the iPhone by USB to delete items.');
+
+    const targets = [...new Set(assetIds)]
       .map((id) => assetsById.get(id))
-      .filter((a): a is Asset => Boolean(a));
-    if (targets.length === 0) return { deleted: 0, failed: 0, errors: [] };
+      .filter((asset): asset is Asset => Boolean(asset));
+    if (targets.length === 0) throw new Error('The selected items are no longer in the library.');
 
-    let deleted = 0;
-    const errors: Array<{ name: string; message: string }> = [];
+    deleting = true;
+    try {
+      const errors: Array<{ name: string; message: string }> = [];
+      const checked = await device.pool.map(
+        targets,
+        async (afc, asset) => {
+          const { size } = await afc.stat('/DCIM/' + asset.id);
+          return { id: asset.id, folder: asset.folder, name: asset.name, size };
+        },
+        { onError: (asset, _i, err) => errors.push({ name: asset.id, message: (err as Error).message }) },
+      );
+      if (session !== device) throw new Error('The iPhone disconnected.');
+      const candidates = checked.filter((asset) => asset !== undefined);
+      const results = candidates.length ? await deleteFromPhotos(device.info.udid, candidates) : [];
+      const deleted = new Set<string>();
+      for (const { id, error } of results) {
+        if (error === null) deleted.add(id);
+        else errors.push({ name: id, message: error });
+      }
 
-    await session.pool.map(
-      targets,
-      async (afc, asset) => {
-        await afc.removePath('/DCIM/' + asset.id);
-        deleted++;
-        assetsById.delete(asset.id);
-      },
-      {
-        concurrency: 4,
-        onError: (asset, _i, err) =>
-          errors.push({ name: asset.name, message: (err as Error).message }),
-      },
-    );
+      if (session === device) {
+        for (const id of deleted) assetsById.delete(id);
+        assets = assets.filter((asset) => !deleted.has(asset.id));
+      }
 
-    // Drop them from the in-memory index so the grid stops showing them.
-    const gone = new Set(targets.map((a) => a.id));
-    assets = assets.filter((a) => !gone.has(a.id) || errors.some((e) => e.name === a.name));
-
-    return { deleted, failed: errors.length, errors: errors.slice(0, 20) };
+      return { deleted: deleted.size, failed: errors.length, errors: errors.slice(0, 20) };
+    } finally {
+      deleting = false;
+    }
   });
 
   ipcMain.handle('thumbs:prefetch', (_event, ids: Array<{ id: string; isVideo: boolean }>) => {

@@ -30,14 +30,8 @@ export function DeleteDialog({ assets, onCancel, onConfirm, busy }: DeleteDialog
         <h2>Delete {count(assets.length)} item{assets.length === 1 ? '' : 's'} from the iPhone</h2>
 
         <div className="hint-box danger-box">
-          <b>This cannot be undone from here.</b> Files are removed from the phone
-          immediately — they do not go to Recently Deleted, and this app cannot bring
-          them back.
-          <br />
-          <br />
-          iCloud Photos is on for this library. This removes the file from the phone,
-          but the asset stays in your Photos database and iCloud may re-download it.
-          To delete for good, and from iCloud, delete in the Photos app.
+          <b>Deletion may be permanent.</b> Keep the iPhone connected by USB and unlocked.
+          If iCloud Photos prevents deletion over USB, delete the items in Photos on the iPhone.
         </div>
 
         <div className="prop-row" style={{ borderRadius: 8, border: '1px solid var(--line)' }}>
