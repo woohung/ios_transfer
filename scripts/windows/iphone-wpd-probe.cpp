@@ -24,6 +24,7 @@
 #include <cwctype>
 #include <unordered_map>
 #include <mutex>
+#include <atomic>
 
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
@@ -324,7 +325,7 @@ static std::string hash_resource(IPortableDeviceResources* resources, const std:
     };
     check(BCryptOpenAlgorithmProvider(&crypto.alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0));
     check(BCryptCreateHash(crypto.alg, &crypto.hash, nullptr, 0, nullptr, 0, 0));
-    std::vector<UCHAR> buffer(std::max(64UL * 1024, std::min(optimal, 4UL * 1024 * 1024)));
+    std::vector<UCHAR> buffer(std::max(1UL, std::min(optimal ? optimal : 64UL * 1024, 1024UL * 1024)));
     json_stage("reading the matching file through WPD");
     ULONGLONG total = 0;
     auto nextProgress = Clock::now();
@@ -494,23 +495,51 @@ static std::vector<ObjectMetadata> metadata_page(IPortableDeviceProperties* prop
     return result;
 }
 
+using MetadataCache = std::unordered_map<std::wstring, ObjectMetadata>;
+
+class CatalogEvents : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+    IPortableDeviceEventCallback, Microsoft::WRL::FtmBase> {
+public:
+    STDMETHODIMP OnEvent(IPortableDeviceValues* values) noexcept override {
+        GUID event{};
+        if (FAILED(values->GetGuidValue(WPD_EVENT_PARAMETER_EVENT_ID, &event)) ||
+            !IsEqualGUID(event, WPD_EVENT_OBJECT_REMOVED)) {
+            ++revision;
+        }
+        return S_OK;
+    }
+    std::atomic<unsigned> revision{0};
+};
+
 static void index_folder(IPortableDeviceContent* content, IPortableDeviceProperties* properties,
     ComPtr<IPortableDevicePropertiesBulk>& bulk, IPortableDeviceKeyCollection* keys,
-    IPortableDeviceKeyCollection* sizeKey, const wchar_t* parent, Index& index, int depth) {
+    IPortableDeviceKeyCollection* sizeKey, const wchar_t* parent, Index& index,
+    const MetadataCache& prior, MetadataCache& fresh, int depth) {
     auto list = children(content, parent);
     for (;;) {
-        json_stage("listing camera objects through WPD");
+        json_stage("listing camera object IDs through WPD");
         const auto page = next(list.Get(), 32);
         if (page.empty()) break;
-        const auto metadata = metadata_page(properties, bulk, keys, page);
-        for (size_t i = 0; i < page.size(); ++i) {
-            const auto& id = page[i];
-            const auto& item = metadata[i];
+
+        std::vector<std::wstring> missing;
+        for (const auto& id : page)
+            if (prior.find(id) == prior.end()) missing.push_back(id);
+        if (!missing.empty()) {
+            auto metadata = metadata_page(properties, bulk, keys, missing);
+            for (size_t i = 0; i < missing.size(); ++i)
+                fresh.emplace(missing[i], std::move(metadata[i]));
+        }
+
+        for (const auto& id : page) {
+            if (const auto existing = prior.find(id); existing != prior.end())
+                fresh.emplace(id, existing->second);
+            const auto& item = fresh.at(id);
             if (!item.hasType) throw std::runtime_error("Windows did not return the camera object type.");
             if (IsEqualGUID(item.type, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT) ||
                 IsEqualGUID(item.type, WPD_CONTENT_TYPE_FOLDER)) {
                 if (depth == 0) throw std::runtime_error("Windows returned an unexpected camera folder depth.");
-                index_folder(content, properties, bulk, keys, sizeKey, id.c_str(), index, depth - 1);
+                index_folder(content, properties, bulk, keys, sizeKey, id.c_str(), index, prior, fresh, depth - 1);
                 continue;
             }
 
@@ -518,9 +547,12 @@ static void index_folder(IPortableDeviceContent* content, IPortableDevicePropert
             if (name.empty()) throw std::runtime_error("Windows did not return a camera filename.");
             auto found = index.find(name);
             if (found == index.end()) continue;
-            json_stage("checking the size of a matching camera file");
+            json_stage("checking a matching camera file");
             ComPtr<IPortableDeviceValues> values;
             winrt::check_hresult(properties->GetValues(id.c_str(), sizeKey, values.GetAddressOf()));
+            auto currentName = read_string(values.Get(), WPD_OBJECT_ORIGINAL_FILE_NAME);
+            if (currentName.empty()) currentName = read_string(values.Get(), WPD_OBJECT_NAME);
+            if (lower(currentName) != name) throw std::runtime_error("Windows camera metadata changed.");
             ULONGLONG size{};
             winrt::check_hresult(values->GetUnsignedLargeIntegerValue(WPD_OBJECT_SIZE, &size));
             found->second.push_back({id, size});
@@ -528,21 +560,18 @@ static void index_folder(IPortableDeviceContent* content, IPortableDevicePropert
     }
 }
 
+static void report_wpd_error(size_t id, const char* operation, HRESULT status) {
+    std::cout << "{\"id\":\"" << id << "\",\"error\":\"Windows failed while " << operation
+              << " (HRESULT 0x" << std::hex << static_cast<unsigned long>(status) << std::dec << ").";
+    if (status == HRESULT_FROM_WIN32(ERROR_GEN_FAILURE)) {
+        std::cout << " The iPhone or its Windows USB driver did not complete the request.";
+    }
+    std::cout << "\"}" << std::endl;
+}
+
 static void run_delete(const std::wstring& serial) {
     if (serial.empty() || serial.find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos)
         throw std::runtime_error("Invalid iPhone serial.");
-    std::vector<Target> targets;
-    Index index;
-    for (std::string line; std::getline(std::cin, line) && !line.empty();) {
-        const auto tab = line.find('\t');
-        if (tab == std::string::npos) throw std::runtime_error("Invalid delete request.");
-        const auto name = lower(from_hex(line.substr(0, tab)));
-        const auto size = std::stoull(line.substr(tab + 1));
-        targets.push_back({name, size});
-        index.try_emplace(name);
-    }
-    if (targets.empty()) return;
-
     json_stage("finding the iPhone in Windows");
     const auto deviceId = find_device(serial);
     auto device = create<IPortableDevice>(CLSID_PortableDeviceFTM);
@@ -559,46 +588,86 @@ static void run_delete(const std::wstring& serial) {
     for (const auto& key : {WPD_OBJECT_CONTENT_TYPE, WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_NAME})
         winrt::check_hresult(keys->Add(key));
     auto sizeKey = create<IPortableDeviceKeyCollection>(CLSID_PortableDeviceKeyCollection);
-    winrt::check_hresult(sizeKey->Add(WPD_OBJECT_SIZE));
+    for (const auto& key : {WPD_OBJECT_SIZE, WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_NAME})
+        winrt::check_hresult(sizeKey->Add(key));
     ComPtr<IPortableDevicePropertiesBulk> bulk;
     props.As(&bulk);
-    index_folder(content.Get(), props.Get(), bulk, keys.Get(), sizeKey.Get(), WPD_DEVICE_OBJECT_ID, index, 3);
+    auto events = Microsoft::WRL::Make<CatalogEvents>();
+    struct Subscription {
+        IPortableDevice* device;
+        LPWSTR cookie{};
+        ~Subscription() { if (cookie) { device->Unadvise(cookie); CoTaskMemFree(cookie); } }
+    } subscription{device.Get()};
+    const bool subscribed = events && SUCCEEDED(device->Advise(0, events.Get(), nullptr, &subscription.cookie));
+    MetadataCache cache;
+    unsigned lastRevision = 0;
 
-    for (size_t i = 0; i < targets.size(); ++i) {
-        const auto& target = targets[i];
-        auto& candidates = index.at(target.name);
-        if (std::none_of(candidates.begin(), candidates.end(),
-            [&](const auto& item) { return item.size == target.size; })) {
-            report(i, "Windows did not expose an original with this name and size.");
-            continue;
+    for (;;) {
+        std::vector<Target> targets;
+        Index index;
+        for (std::string line; std::getline(std::cin, line) && !line.empty();) {
+            const auto tab = line.find('\t');
+            if (tab == std::string::npos) throw std::runtime_error("Invalid delete request.");
+            const auto name = lower(from_hex(line.substr(0, tab)));
+            const auto size = std::stoull(line.substr(tab + 1));
+            targets.push_back({name, size});
+            index.try_emplace(name);
         }
-        std::cout << "{\"hashId\":\"" << i << "\"}" << std::endl;
-        std::string hash;
-        if (!std::getline(std::cin, hash)) return;
-        if (hash.size() != 64 || hash.find_first_not_of("0123456789abcdef") != std::string::npos) {
-            report(i, "The original could not be verified.");
-            continue;
+        if (targets.empty()) break;
+
+        const auto revision = subscribed ? events->revision.load() : 0;
+        if (!subscribed || revision != lastRevision) cache.clear();
+        MetadataCache fresh;
+        index_folder(content.Get(), props.Get(), bulk, keys.Get(), sizeKey.Get(), WPD_DEVICE_OBJECT_ID, index, cache, fresh, 3);
+        if (subscribed && events->revision.load() != revision) {
+            throw std::runtime_error("The Windows camera catalog changed during lookup.");
         }
-        try {
-            std::vector<std::wstring> matched;
-            for (const auto& candidate : candidates)
-                if (candidate.size == target.size && hash_resource(resources.Get(), candidate.id, candidate.size) == hash)
-                    matched.push_back(candidate.id);
-            if (matched.size() != 1) {
-                report(i, "Windows could not verify a unique copy of this original.");
+        cache = std::move(fresh);
+        lastRevision = revision;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            const auto& target = targets[i];
+            auto& candidates = index.at(target.name);
+            if (std::none_of(candidates.begin(), candidates.end(),
+                [&](const auto& item) { return item.size == target.size; })) {
+                report(i, "Windows did not expose an original with this name and size.");
                 continue;
             }
-            json_stage("deleting the verified object through WPD");
-            delete_id(content.Get(), matched.front());
-            report(i);
-            candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
-                [&](const auto& candidate) { return candidate.id == matched.front(); }), candidates.end());
-        } catch (const winrt::hresult_error& error) {
-            std::cout << "{\"id\":\"" << i << "\",\"error\":\"Windows WPD returned HRESULT 0x"
-                      << std::hex << static_cast<unsigned long>(error.code()) << std::dec << ".\"}" << std::endl;
-        } catch (const std::exception&) {
-            report(i, "Windows could not read the entire original or confirm its deletion.");
+            std::cout << "{\"hashId\":\"" << i << "\"}" << std::endl;
+            std::string hash;
+            if (!std::getline(std::cin, hash)) return;
+            if (hash.size() != 64 || hash.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                report(i, "The original could not be verified.");
+                continue;
+            }
+            const char* operation = "reading the verified candidate";
+            try {
+                std::vector<std::wstring> matched;
+                for (const auto& candidate : candidates)
+                    if (candidate.size == target.size && hash_resource(resources.Get(), candidate.id, candidate.size) == hash)
+                        matched.push_back(candidate.id);
+                if (matched.size() != 1) {
+                    report(i, "Windows could not verify a unique copy of this original.");
+                    continue;
+                }
+                if (subscribed && events->revision.load() != revision) {
+                    report(i, "The Windows camera catalog changed during verification. Try again.");
+                    continue;
+                }
+                operation = "deleting the verified object";
+                json_stage("deleting the verified object through WPD");
+                delete_id(content.Get(), matched.front());
+                report(i);
+                candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                    [&](const auto& candidate) { return candidate.id == matched.front(); }), candidates.end());
+            } catch (const winrt::hresult_error& error) {
+                report_wpd_error(i, operation, error.code());
+                cache.clear();
+            } catch (const std::exception&) {
+                report(i, "Windows could not read the entire original or confirm deletion. Check Photos before retrying.");
+                cache.clear();
+            }
         }
+        std::cout << "{\"done\":true}" << std::endl;
     }
 }
 

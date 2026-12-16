@@ -11,7 +11,7 @@ import { loadMetadata, scanLibrary, summarize } from './library/scanner';
 import { ThumbnailService } from './library/thumbnails';
 import { DurationService } from './library/duration';
 import { expandSelection, TransferJob } from './library/transfer';
-import { deleteFromPhotos } from './library/delete';
+import { closeDeleteSession, deleteFromPhotos } from './library/delete';
 import { CreationTimeWriter } from './library/filetimes';
 import { loadBounds, loadSettings, saveBounds, saveSettings } from './settings';
 import type {
@@ -91,6 +91,7 @@ function describeFailure(err: unknown): { message: string; hint?: string } {
 }
 
 async function teardownSession(): Promise<void> {
+  closeDeleteSession();
   scanAbort?.abort();
   scanAbort = null;
   for (const job of jobs.values()) job.cancel();
