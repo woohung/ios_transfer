@@ -67,6 +67,8 @@ const api = {
     ipcRenderer.invoke('transfer:start', { assetIds, options }),
   cancelTransfer: (jobId: string): Promise<void> => ipcRenderer.invoke('transfer:cancel', jobId),
 
+  onDeleteStatus: (handler: (status: string) => void): Unsubscribe =>
+    subscribe('assets:delete-status', handler),
   onState: (handler: (state: ConnectionState) => void): Unsubscribe =>
     subscribe('device:state', handler),
   onScanProgress: (handler: (progress: ScanProgress) => void): Unsubscribe =>

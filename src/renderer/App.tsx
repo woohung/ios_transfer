@@ -74,6 +74,8 @@ export function App(): JSX.Element {
   const [properties, setProperties] = useState<Asset | null>(null);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [deleteStatus, setDeleteStatus] = useState('');
+  useEffect(() => window.ios.onDeleteStatus(setDeleteStatus), []);
   // Durations are only known once read from each movie header; the duration
   // filter needs them for every candidate, so they are gathered on demand.
   const durationsRef = useRef<
@@ -349,6 +351,7 @@ export function App(): JSX.Element {
   }, [selectedAssets]);
 
   const runDelete = useCallback(async () => {
+    setDeleteStatus('starting');
     setDeleting(true);
     try {
       const result = await window.ios.deleteAssets([...selected]);
@@ -670,6 +673,7 @@ export function App(): JSX.Element {
         <DeleteDialog
           assets={selectedAssets}
           busy={deleting}
+          status={deleteStatus}
           onCancel={() => setDeleteOpen(false)}
           onConfirm={() => void runDelete()}
         />

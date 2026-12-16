@@ -14,7 +14,8 @@ interface DeleteResult {
 export async function deleteFromPhotos(
   udid: string,
   assets: Array<Pick<Asset, 'id' | 'name' | 'size'>>,
-  hashOriginal: (id: string, signal: AbortSignal) => Promise<string>,
+  hashOriginal: (id: string, signal: AbortSignal, onRead: (bytes: number) => void) => Promise<string>,
+  onStatus: (message: string) => void,
 ): Promise<DeleteResult[]> {
   if (process.platform !== 'win32') {
     throw new Error('Deleting from this app requires Windows. You can delete items in Photos on the iPhone.');
@@ -38,6 +39,10 @@ export async function deleteFromPhotos(
   const hashErrors = new Map<string, string>();
   let message = 'Windows did not confirm deletion. Check Photos on the iPhone.';
   let timeout: NodeJS.Timeout;
+  const reportReading = (stage: string, read?: number, total?: number) => {
+    waitFor(stage, 120_000);
+    onStatus(read !== undefined && total ? stage + ' (' + Math.min(100, Math.floor(read / total * 100)) + '%)' : stage);
+  };
   function waitFor(stage: string, milliseconds = 30_000): void {
     clearTimeout(timeout);
     timeout = setTimeout(() => {
@@ -54,17 +59,33 @@ export async function deleteFromPhotos(
       child.stdin.write(request.join('\r\n') + '\r\n\r\n');
       for await (const line of lines) {
         if (!line.trim()) continue;
-        const result = JSON.parse(line) as { id?: string; hashId?: string; stage?: string; error: string | null };
+        const result = JSON.parse(line) as {
+          id?: string; hashId?: string; stage?: string; bytesRead?: number; bytesTotal?: number; error: string | null;
+        };
         if (result.stage) {
-          waitFor(result.stage, result.stage.startsWith('reading ') ? 120_000 : 30_000);
+          if (result.stage.startsWith('reading ') || result.stage.startsWith('opening the matching file')) {
+            reportReading(result.stage, result.bytesRead, result.bytesTotal);
+          } else {
+            waitFor(result.stage);
+            onStatus(result.stage);
+          }
         } else if (result.hashId) {
           const asset = assets[Number(result.hashId)];
           if (!asset) throw new Error('The Windows helper returned an unknown item.');
-          waitFor('reading ' + asset.id + ' through AFC', 120_000);
+          const stage = 'reading the original ' + asset.name + ' from iPhone';
+          reportReading(stage);
+          let lastUpdate = 0;
           let hash = '';
           try {
             hash = await Promise.race([
-              hashOriginal(asset.id, abort.signal),
+              hashOriginal(asset.id, abort.signal, (bytesRead) => {
+                if (abort.signal.aborted) return;
+                const now = Date.now();
+                if (now - lastUpdate >= 1000) {
+                  lastUpdate = now;
+                  reportReading(stage, bytesRead, asset.size);
+                }
+              }),
               closed.then(() => { throw new Error('The Windows helper stopped.'); }),
             ]);
           } catch (err) {

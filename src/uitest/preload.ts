@@ -109,6 +109,7 @@ contextBridge.exposeInMainWorld('ios', {
     return () => undefined;
   },
   onMetadata: noop,
+  onDeleteStatus: () => () => {},
   onStats: (handler: (s: unknown) => void) => {
     setTimeout(
       () =>

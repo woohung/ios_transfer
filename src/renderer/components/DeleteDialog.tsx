@@ -14,9 +14,10 @@ export interface DeleteDialogProps {
   onCancel: () => void;
   onConfirm: () => void;
   busy: boolean;
+  status: string;
 }
 
-export function DeleteDialog({ assets, onCancel, onConfirm, busy }: DeleteDialogProps): JSX.Element {
+export function DeleteDialog({ assets, onCancel, onConfirm, busy, status }: DeleteDialogProps): JSX.Element {
   const [typed, setTyped] = useState('');
   const totalBytes = assets.reduce((n, a) => n + a.size, 0);
   const armed = typed.trim().toUpperCase() === 'DELETE' && !busy;
@@ -67,6 +68,8 @@ export function DeleteDialog({ assets, onCancel, onConfirm, busy }: DeleteDialog
             onChange={(event) => setTyped(event.target.value)}
           />
         </div>
+
+        {busy && <p role="status">{status}</p>}
 
         <div className="modal-actions">
           <button className="btn ghost" onClick={onCancel} disabled={busy}>

@@ -424,6 +424,7 @@ function registerIpc(): void {
     if (targets.length === 0) throw new Error('The selected items are no longer in the library.');
 
     deleting = true;
+    send('assets:delete-status', 'checking the originals on the iPhone');
     try {
       const errors: Array<{ name: string; message: string }> = [];
       const deadline = AbortSignal.timeout(30_000);
@@ -451,19 +452,21 @@ function registerIpc(): void {
         names.set(name, (names.get(name) ?? 0) + 1);
       }
       const byId = new Map(candidates.map((asset) => [asset.id, asset]));
-      const results = candidates.length ? await deleteFromPhotos(device.info.udid, candidates, async (id, signal) => {
+      const results = candidates.length ? await deleteFromPhotos(device.info.udid, candidates, async (id, signal, onRead) => {
         const asset = byId.get(id);
         if (!asset || session !== device) throw new Error('The iPhone or original is no longer available.');
         if (names.get(asset.name.toLowerCase()) !== 1) {
           throw new Error('Several iPhone originals share this filename. Delete the item in Photos on the iPhone.');
         }
         const hash = createHash('sha256');
+        let bytesRead = 0;
         const size = await device.pool.run((afc) => afc.streamFile('/DCIM/' + id, (chunk) => {
           hash.update(chunk);
+          onRead(bytesRead += chunk.length);
         }, { signal }));
         if (size !== asset.size) throw new Error('The original changed while it was being verified.');
         return hash.digest('hex');
-      }) : [];
+      }, (status) => send('assets:delete-status', status)) : [];
       const deleted = new Set<string>();
       for (const { id, error } of results) {
         if (error === null) deleted.add(id);

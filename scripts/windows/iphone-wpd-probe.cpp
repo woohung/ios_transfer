@@ -303,7 +303,8 @@ static void report(size_t id, const char* error = nullptr) {
     std::cout << '}' << std::endl;
 }
 
-static std::string hash_resource(IPortableDeviceResources* resources, const std::wstring& id) {
+static std::string hash_resource(IPortableDeviceResources* resources, const std::wstring& id, ULONGLONG size) {
+    json_stage("opening the matching file through WPD");
     ComPtr<IStream> stream;
     DWORD optimal = 0;
     winrt::check_hresult(resources->GetStream(id.c_str(), WPD_RESOURCE_DEFAULT, STGM_READ, &optimal,
@@ -322,12 +323,26 @@ static std::string hash_resource(IPortableDeviceResources* resources, const std:
     check(BCryptOpenAlgorithmProvider(&crypto.alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0));
     check(BCryptCreateHash(crypto.alg, &crypto.hash, nullptr, 0, nullptr, 0, 0));
     std::vector<UCHAR> buffer(std::max(64UL * 1024, std::min(optimal, 4UL * 1024 * 1024)));
+    json_stage("reading the matching file through WPD");
+    ULONGLONG total = 0;
+    auto nextProgress = Clock::now();
     for (;;) {
         ULONG read = 0;
-        winrt::check_hresult(stream->Read(buffer.data(), static_cast<ULONG>(buffer.size()), &read));
+        const auto status = stream->Read(buffer.data(), static_cast<ULONG>(buffer.size()), &read);
+        winrt::check_hresult(status);
         if (!read) break;
+        total += read;
+        if (total > size) throw std::runtime_error("Windows returned more bytes than expected.");
         check(BCryptHashData(crypto.hash, buffer.data(), read, 0));
+        const auto now = Clock::now();
+        if (now >= nextProgress) {
+            std::cout << "{\"stage\":\"reading the matching file through WPD\",\"bytesRead\":"
+                      << total << ",\"bytesTotal\":" << size << '}' << std::endl;
+            nextProgress = now + std::chrono::seconds(1);
+        }
+        if (status == S_FALSE) break;
     }
+    if (total != size) throw std::runtime_error("Windows returned fewer bytes than expected.");
     UCHAR digest[32]{};
     check(BCryptFinishHash(crypto.hash, digest, sizeof(digest), 0));
     std::string hash;
@@ -448,10 +463,9 @@ static void run_delete(const std::wstring& serial) {
             continue;
         }
         try {
-            json_stage("reading the matching file through WPD");
             std::vector<std::wstring> matched;
             for (const auto& candidate : candidates)
-                if (candidate.size == target.size && hash_resource(resources.Get(), candidate.id) == hash)
+                if (candidate.size == target.size && hash_resource(resources.Get(), candidate.id, candidate.size) == hash)
                     matched.push_back(candidate.id);
             if (matched.size() != 1) {
                 report(i, "Windows could not verify a unique copy of this original.");
@@ -466,7 +480,7 @@ static void run_delete(const std::wstring& serial) {
             std::cout << "{\"id\":\"" << i << "\",\"error\":\"Windows WPD returned HRESULT 0x"
                       << std::hex << static_cast<unsigned long>(error.code()) << std::dec << ".\"}" << std::endl;
         } catch (const std::exception&) {
-            report(i, "Windows did not confirm verification or deletion.");
+            report(i, "Windows could not read the entire original or confirm its deletion.");
         }
     }
 }
