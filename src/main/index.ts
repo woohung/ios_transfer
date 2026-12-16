@@ -90,8 +90,8 @@ function describeFailure(err: unknown): { message: string; hint?: string } {
   return { message: (err as Error)?.message ?? 'Could not connect to the device.' };
 }
 
-async function teardownSession(): Promise<void> {
-  closeDeleteSession();
+async function teardownSession(reason?: string): Promise<void> {
+  closeDeleteSession(reason);
   scanAbort?.abort();
   scanAbort = null;
   for (const job of jobs.values()) job.cancel();
@@ -634,8 +634,9 @@ app.whenReady().then(() => {
   app.once('before-quit', () => clearInterval(poll));
 
   void connectDevice();
-  monitor.on('detach', () => {
-    void teardownSession().then(() =>
+  monitor.on('detach', (deviceId: number) => {
+    if (session?.info.deviceId !== deviceId) return;
+    void teardownSession('The iPhone disconnected during deletion.').then(() =>
       setConnection({
         status: 'error',
         message: 'iPhone disconnected.',

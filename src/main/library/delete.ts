@@ -13,9 +13,11 @@ interface DeleteResult {
 
 let worker: ReturnType<typeof openWorker> | undefined;
 
-export function closeDeleteSession(): void {
-  worker?.child.kill();
+export function closeDeleteSession(reason = 'The iPhone session closed.'): void {
+  const current = worker;
   worker = undefined;
+  if (!current || current.abort.signal.aborted) return;
+  current.disconnect(reason);
 }
 
 function openWorker(udid: string) {
@@ -34,11 +36,26 @@ function openWorker(udid: string) {
   child.stderr.resume();
   child.stdin.on('error', () => {});
   const abort = new AbortController();
-  const closed = once(child, 'close').finally(() => abort.abort());
+  const closed = once(child, 'close').then(([code, signal]) => ({ code: code as number | null, signal: signal as string | null }))
+    .finally(() => abort.abort());
   void closed.catch(() => undefined);
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const iterator = lines[Symbol.asyncIterator]();
-  return { udid, child, abort, closed, iterator };
+  return {
+    udid, child, abort, closed, iterator,
+    disconnect(reason: string) {
+      abort.abort(reason);
+      // EOF cancels a pending hash or the next batch. Give an already-issued
+      // WPD call a short window to report its actual result.
+      child.stdin.end();
+      const cleanup = setTimeout(() => child.kill(), 3000);
+      cleanup.unref();
+      void closed.then(
+        () => clearTimeout(cleanup),
+        () => clearTimeout(cleanup),
+      );
+    },
+  };
 }
 
 export async function deleteFromPhotos(
@@ -54,7 +71,7 @@ export async function deleteFromPhotos(
   const { child, abort, closed, iterator } = worker;
   const reported = new Map<string, DeleteResult>();
   const hashErrors = new Map<string, string>();
-  let message = 'Windows did not confirm deletion. Check Photos on the iPhone.';
+  let message: string | undefined;
   let timeout: NodeJS.Timeout | undefined;
   let lastStatus = '';
   const showStatus = (status: string) => {
@@ -81,7 +98,17 @@ export async function deleteFromPhotos(
     for (;;) {
       const { value: line, done } = await iterator.next();
       if (done) {
-        await closed;
+        const { code, signal } = await closed;
+        if (!message) {
+          const reason = typeof abort.signal.reason === 'string' ? abort.signal.reason : '';
+          const exit = code === null ? signal : code === 0 ? '' : '0x' + (code >>> 0).toString(16);
+          message = [
+            reason || 'Windows stopped before confirming deletion.',
+            lastStatus ? 'Last stage: ' + lastStatus + '.' : '',
+            exit ? 'Helper exit: ' + exit + '.' : '',
+            'Check Photos on the iPhone before retrying.',
+          ].filter(Boolean).join(' ');
+        }
         break;
       }
       if (!line.trim()) continue;
@@ -127,9 +154,10 @@ export async function deleteFromPhotos(
         } finally {
           releaseHashWait.abort();
         }
-        if (abort.signal.aborted) break;
-        waitFor('waiting for Windows to verify ' + asset.id);
-        child.stdin.write(hash + '\r\n');
+        if (!abort.signal.aborted) {
+          waitFor('waiting for Windows to verify ' + asset.id);
+          child.stdin.write(hash + '\r\n');
+        }
       } else if (result.id) {
         const asset = assets[Number(result.id)];
         if (!asset) throw new Error('The Windows helper returned an unknown item.');
@@ -144,5 +172,8 @@ export async function deleteFromPhotos(
     if (!complete && worker?.child === child) closeDeleteSession();
   }
 
-  return assets.map(({ id }) => reported.get(id) ?? { id, error: message });
+  return assets.map(({ id }) => reported.get(id) ?? {
+    id,
+    error: message ?? 'Windows did not report a result for this file. Check Photos on the iPhone before retrying.',
+  });
 }
