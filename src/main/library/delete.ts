@@ -24,6 +24,7 @@ $streamType = [Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windo
 $listType = [System.Collections.Generic.IReadOnlyList[object]].GetGenericTypeDefinition()
 $folderList = $listType.MakeGenericType($folderType)
 $fileList = $listType.MakeGenericType($fileType)
+$shallowQuery = [Windows.Storage.Search.CommonFileQuery, Windows.Storage.Search, ContentType=WindowsRuntime]::DefaultQuery
 $permanent = [Windows.Storage.StorageDeleteOption, Windows.Storage, ContentType=WindowsRuntime]::PermanentDelete
 
 $methods = [System.WindowsRuntimeSystemExtensions].GetMethods()
@@ -95,10 +96,15 @@ function Get-CameraFiles($folder, [int]$depth, $names) {
     }
   }
 
-  Write-Stage ('listing files in ' + $folder.Name)
-  $files = Wait-Operation ($folder.GetFilesAsync()) $fileList
-  foreach ($file in $files) {
-    if ($names.ContainsKey($file.Name)) { $file }
+  # Bound the number of WPD objects Windows materializes in one request.
+  $pageSize = 64
+  for ($offset = 0; ; $offset += $files.Count) {
+    Write-Stage ('listing files in ' + $folder.Name + ' from item ' + ($offset + 1))
+    $files = Wait-Operation ($folder.GetFilesAsync($shallowQuery, [uint32]$offset, [uint32]$pageSize)) $fileList
+    foreach ($file in $files) {
+      if ($names.ContainsKey($file.Name)) { $file }
+    }
+    if ($files.Count -lt $pageSize) { break }
   }
 }
 
