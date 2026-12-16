@@ -471,7 +471,7 @@ function registerIpc(): void {
         }
         if (asset.kind === 'video') {
           try {
-            originals.set(asset.id, await hashVideoOriginal(device.pool, asset, readAbort.signal, showDeleteStatus));
+            originals.set(asset.id, await hashVideoOriginal(device, asset, readAbort.signal, showDeleteStatus));
           } catch (err) {
             errors.push({ name: asset.id, message: (err as Error).message });
             continue;

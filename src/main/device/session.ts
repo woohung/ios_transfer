@@ -216,6 +216,20 @@ export class DeviceSession {
     }
   }
 
+  async withDedicatedAfc<T>(signal: AbortSignal, job: (afc: AfcClient) => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    const afc = new AfcClient(await this.lockdown.openServiceStream('com.apple.afc'));
+    const close = () => afc.close();
+    signal.addEventListener('abort', close, { once: true });
+    try {
+      signal.throwIfAborted();
+      return await job(afc);
+    } finally {
+      signal.removeEventListener('abort', close);
+      afc.close();
+    }
+  }
+
   close(): void {
     this.pool.close();
     this.lockdown.close();
