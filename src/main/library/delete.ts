@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { app } from 'electron';
 import { createInterface } from 'node:readline';
 import type { Asset } from '../../shared/types';
+import type { AfcPool } from '../device/session';
 
 interface DeleteResult {
   id: string;
@@ -12,12 +14,16 @@ interface DeleteResult {
 }
 
 let worker: ReturnType<typeof openWorker> | undefined;
+let closing: Promise<void> | undefined;
 
-export function closeDeleteSession(reason = 'The iPhone session closed.'): void {
+export async function closeDeleteSession(reason = 'The iPhone session closed.'): Promise<void> {
   const current = worker;
   worker = undefined;
-  if (!current || current.abort.signal.aborted) return;
-  current.disconnect(reason);
+  if (current && !current.abort.signal.aborted) {
+    current.disconnect(reason);
+    closing = current.closed.then(() => undefined, () => undefined);
+  }
+  await closing;
 }
 
 function openWorker(udid: string) {
@@ -65,7 +71,7 @@ export async function deleteFromPhotos(
   onStatus: (message: string) => void,
 ): Promise<DeleteResult[]> {
   if (worker?.udid !== udid || worker.abort.signal.aborted || worker.child.killed) {
-    closeDeleteSession();
+    await closeDeleteSession();
     worker = openWorker(udid);
   }
   const { child, abort, closed, iterator } = worker;
@@ -169,11 +175,71 @@ export async function deleteFromPhotos(
     }
   } finally {
     clearTimeout(timeout);
-    if (!complete && worker?.child === child) closeDeleteSession();
+    if (!complete && worker?.child === child) await closeDeleteSession();
   }
 
   return assets.map(({ id }) => reported.get(id) ?? {
     id,
     error: message ?? 'Windows did not report a result for this file. Check Photos on the iPhone before retrying.',
   });
+}
+
+
+/** Reads a video through AFC before any WPD session is opened for this batch. */
+export async function hashVideoOriginal(
+  pool: AfcPool,
+  asset: Pick<Asset, 'id' | 'name' | 'size'>,
+  signal: AbortSignal,
+  onStatus: (status: string) => void,
+): Promise<string> {
+  const watchdog = new AbortController();
+  const status = 'reading the original ' + asset.name + ' through AFC';
+  let read = 0;
+  let timer: NodeJS.Timeout | undefined;
+  let nextUpdate = 0;
+  const resetTimeout = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => watchdog.abort(new Error('Timed out while ' + status + '.')), 120_000);
+  };
+  const onDisconnect = () => watchdog.abort(signal.reason);
+  signal.throwIfAborted();
+  signal.addEventListener('abort', onDisconnect, { once: true });
+  resetTimeout();
+  try {
+    onStatus(status);
+    const original = pool.run((afc) => afc.withFile('/DCIM/' + asset.id, async (file) => {
+      const hash = createHash('sha256');
+      while (read < asset.size) {
+        watchdog.signal.throwIfAborted();
+        const chunk = await file.read(Math.min(256 * 1024, asset.size - read));
+        watchdog.signal.throwIfAborted();
+        if (!chunk.length || read + chunk.length > asset.size) {
+          throw new Error('Could not read the entire original from the iPhone.');
+        }
+        hash.update(chunk);
+        read += chunk.length;
+        resetTimeout();
+        if (Date.now() >= nextUpdate || read === asset.size) {
+          onStatus(status + ' (' + Math.floor(read / asset.size * 100) + '%)');
+          nextUpdate = Date.now() + 1000;
+        }
+      }
+      // Confirm that AFC reached EOF at the size reported for this original.
+      const extra = await file.read(1);
+      if (extra.length) throw new Error('The original grew while it was being verified.');
+      return hash.digest('hex');
+    }));
+    return await Promise.race([
+      original,
+      once(watchdog.signal, 'abort').then(() => { throw watchdog.signal.reason; }),
+    ]);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    const percent = asset.size ? Math.floor(read / asset.size * 100) : 0;
+    throw new Error(reason + ' Read ' + percent + '% of ' + asset.name + ' through AFC.');
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', onDisconnect);
+    watchdog.abort();
+  }
 }

@@ -11,7 +11,7 @@ import { loadMetadata, scanLibrary, summarize } from './library/scanner';
 import { ThumbnailService } from './library/thumbnails';
 import { DurationService } from './library/duration';
 import { expandSelection, TransferJob } from './library/transfer';
-import { closeDeleteSession, deleteFromPhotos } from './library/delete';
+import { closeDeleteSession, deleteFromPhotos, hashVideoOriginal } from './library/delete';
 import { CreationTimeWriter } from './library/filetimes';
 import { loadBounds, loadSettings, saveBounds, saveSettings } from './settings';
 import type {
@@ -45,6 +45,7 @@ let assets: Asset[] = [];
 let assetsById = new Map<string, Asset>();
 let connection: ConnectionState = { status: 'idle' };
 let scanAbort: AbortController | null = null;
+let deleteReadAbort: AbortController | null = null;
 const jobs = new Map<string, TransferJob>();
 
 const send = (channel: string, payload: unknown): void => {
@@ -91,7 +92,8 @@ function describeFailure(err: unknown): { message: string; hint?: string } {
 }
 
 async function teardownSession(reason?: string): Promise<void> {
-  closeDeleteSession(reason);
+  deleteReadAbort?.abort(new Error(reason ?? 'The iPhone session closed.'));
+  void closeDeleteSession(reason);
   scanAbort?.abort();
   scanAbort = null;
   for (const job of jobs.values()) job.cancel();
@@ -425,7 +427,10 @@ function registerIpc(): void {
     if (targets.length === 0) throw new Error('The selected items are no longer in the library.');
 
     deleting = true;
-    send('assets:delete-status', 'checking the originals on the iPhone');
+    const readAbort = new AbortController();
+    deleteReadAbort = readAbort;
+    const showDeleteStatus = (status: string) => send('assets:delete-status', status);
+    showDeleteStatus('checking the originals on the iPhone');
     try {
       const errors: Array<{ name: string; message: string }> = [];
       const deadline = AbortSignal.timeout(30_000);
@@ -433,8 +438,8 @@ function registerIpc(): void {
         device.pool.map(
           targets,
           async (afc, asset) => {
-            const { size } = await afc.stat('/DCIM/' + asset.id);
-            return { id: asset.id, name: asset.name, size };
+            const { size, mtime } = await afc.stat('/DCIM/' + asset.id);
+            return { id: asset.id, name: asset.name, size, mtime, kind: asset.kind };
           },
           {
             signal: deadline,
@@ -452,12 +457,40 @@ function registerIpc(): void {
         const name = asset.name.toLowerCase();
         names.set(name, (names.get(name) ?? 0) + 1);
       }
-      const byId = new Map(candidates.map((asset) => [asset.id, asset]));
-      const results = candidates.length ? await deleteFromPhotos(device.info.udid, candidates, async (id, signal, onRead) => {
+      const originals = new Map<string, string>();
+      const ready = [];
+      if (candidates.some((asset) => asset.kind === 'video')) await closeDeleteSession();
+      for (const asset of candidates) {
+        if (session !== device || readAbort.signal.aborted) {
+          errors.push({ name: asset.id, message: 'The iPhone disconnected before this item was verified.' });
+          continue;
+        }
+        if (names.get(asset.name.toLowerCase()) !== 1) {
+          errors.push({ name: asset.id, message: 'Several iPhone originals share this filename. Delete the item in Photos on the iPhone.' });
+          continue;
+        }
+        if (asset.kind === 'video') {
+          try {
+            originals.set(asset.id, await hashVideoOriginal(device.pool, asset, readAbort.signal, showDeleteStatus));
+          } catch (err) {
+            errors.push({ name: asset.id, message: (err as Error).message });
+            continue;
+          }
+        }
+        ready.push(asset);
+      }
+
+      const byId = new Map(ready.map((asset) => [asset.id, asset]));
+      const results = ready.length && session === device ? await deleteFromPhotos(device.info.udid, ready, async (id, signal, onRead) => {
         const asset = byId.get(id);
         if (!asset || session !== device) throw new Error('The iPhone or original is no longer available.');
-        if (names.get(asset.name.toLowerCase()) !== 1) {
-          throw new Error('Several iPhone originals share this filename. Delete the item in Photos on the iPhone.');
+        const original = originals.get(id);
+        if (original) {
+          const info = await device.pool.run((afc) => afc.stat('/DCIM/' + id));
+          if (info.size !== asset.size || info.mtime !== asset.mtime) {
+            throw new Error('The original changed while it was being verified.');
+          }
+          return original;
         }
         const hash = createHash('sha256');
         let bytesRead = 0;
@@ -467,7 +500,7 @@ function registerIpc(): void {
         }, { signal }));
         if (size !== asset.size) throw new Error('The original changed while it was being verified.');
         return hash.digest('hex');
-      }, (status) => send('assets:delete-status', status)) : [];
+      }, showDeleteStatus) : ready.map(({ id }) => ({ id, error: 'The iPhone disconnected before deletion.' }));
       const deleted = new Set<string>();
       for (const { id, error } of results) {
         if (error === null) deleted.add(id);
@@ -481,6 +514,7 @@ function registerIpc(): void {
 
       return { deleted: deleted.size, failed: errors.length, errors: errors.slice(0, 20) };
     } finally {
+      deleteReadAbort = null;
       deleting = false;
     }
   });
