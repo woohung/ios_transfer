@@ -83,7 +83,10 @@ $root = $storage::FromId($matchingDevices[0].Id)
 # Windows can expose localized storage names and date-based camera folders.
 # Enumerate the hierarchy instead of using AFC folder names as Windows paths.
 function Get-CameraFiles($folder, [int]$depth, $names) {
-  if ($depth -gt 0) {
+  # PTP groups files into YYYYMM_a (or legacy 100APPLE) leaf folders.
+  # Asking the provider for subfolders inside these can stall.
+  $isCameraFolder = $folder.Name -match '^(?:[0-9]{6}[_a-z0-9]*|[0-9]{3}[a-z]+)$'
+  if ($depth -gt 0 -and -not $isCameraFolder) {
     Write-Stage ('listing folders in ' + $folder.Name)
     $children = Wait-Operation ($folder.GetFoldersAsync()) $folderList
     if ($children.Count -gt 0) {
