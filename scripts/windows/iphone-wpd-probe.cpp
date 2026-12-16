@@ -1,3 +1,4 @@
+#define NOMINMAX
 #include <windows.h>
 #include <cfgmgr32.h>
 #include <bcrypt.h>
@@ -261,7 +262,6 @@ static bool matches_serial(const DeviceInformation& device, const std::wstring& 
 }
 
 static std::wstring find_device(const std::wstring& serial) {
-    using winrt::Windows::Foundation::Collections::IVector;
     auto keys = winrt::single_threaded_vector<winrt::hstring>({L"System.Devices.DeviceInstanceId"});
     const auto devices = DeviceInformation::FindAllAsync(StorageDevice::GetDeviceSelector(), keys).get();
     std::wstring found;
