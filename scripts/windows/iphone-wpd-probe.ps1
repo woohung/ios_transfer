@@ -8,7 +8,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $compiler = Get-Command cl.exe -ErrorAction SilentlyContinue
 if (-not $compiler) {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installerswhere.exe'
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
     $install = if (Test-Path -LiteralPath $vswhere) {
         & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     }
