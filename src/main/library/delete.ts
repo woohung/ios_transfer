@@ -22,7 +22,7 @@ export async function deleteFromPhotos(
 
   const helper = app.isPackaged
     ? path.join(process.resourcesPath, 'iphone-wpd-probe.exe')
-    : path.join(app.getAppPath(), 'dist', 'probe', 'iphone-wpd-probe.exe');
+    : path.join(app.getAppPath(), 'build', 'iphone-wpd-probe.exe');
   if (!existsSync(helper)) {
     throw new Error('Windows deletion helper is missing. Install the Windows build that includes it.');
   }

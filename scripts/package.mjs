@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const out = path.join(root, 'release');
-const wpdHelper = path.join(root, 'dist', 'probe', 'iphone-wpd-probe.exe');
+const wpdHelper = path.join(root, 'build', 'iphone-wpd-probe.exe');
 
 /** Paths kept out of the package, matched against app-relative paths. */
 const IGNORE = [
@@ -41,6 +41,8 @@ function bail(err) {
   throw err;
 }
 
+if (!existsSync(wpdHelper)) throw new Error('The Windows WPD helper is missing from build/.');
+
 try {
   rmSync(out, { recursive: true, force: true });
 } catch (err) {
@@ -55,7 +57,7 @@ const paths = await packager({
   arch: 'x64',
   icon: path.join(root, 'build', 'icon.ico'),
   asar: true,
-  extraResource: existsSync(wpdHelper) ? [wpdHelper] : [],
+  extraResource: [wpdHelper],
   overwrite: true,
   prune: true,
   ignore: IGNORE,
