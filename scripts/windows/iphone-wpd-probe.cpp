@@ -108,9 +108,9 @@ static std::vector<std::wstring> next(IEnumPortableDeviceObjectIDs* list, DWORD 
     return ids;
 }
 
-static std::wstring read_name(IPortableDeviceValues* values) {
+static std::wstring read_string(IPortableDeviceValues* values, REFPROPERTYKEY key) {
     LPWSTR name = nullptr;
-    if (FAILED(values->GetStringValue(WPD_OBJECT_NAME, &name))) return {};
+    if (FAILED(values->GetStringValue(key, &name))) return {};
     std::wstring result(name);
     CoTaskMemFree(name);
     return result;
@@ -123,18 +123,42 @@ static void find_wpd_folders(IPortableDeviceContent* content, IPortableDevicePro
     auto list = children(content, parent);
     for (;;) {
         const auto ids = next(list.Get(), 32);
+        if (depth == 4)
+            std::wcout << L"WPD root batch count=" << ids.size() << std::endl;
         if (ids.empty()) break;
         for (const auto& id : ids) {
             ComPtr<IPortableDeviceValues> values;
             winrt::check_hresult(props->GetValues(id.c_str(), keys, values.GetAddressOf()));
             GUID type{};
-            if (FAILED(values->GetGuidValue(WPD_OBJECT_CONTENT_TYPE, &type))) continue;
-            const auto current = read_name(values.Get());
-            if (IsEqualGUID(type, WPD_CONTENT_TYPE_FOLDER) && same(current, name)) {
+            const auto typeStatus = values->GetGuidValue(WPD_OBJECT_CONTENT_TYPE, &type);
+            const auto current = read_string(values.Get(), WPD_OBJECT_NAME);
+            const auto original = read_string(values.Get(), WPD_OBJECT_ORIGINAL_FILE_NAME);
+            GUID format{};
+            const auto formatStatus = values->GetGuidValue(WPD_OBJECT_FORMAT, &format);
+            const bool folder = IsEqualGUID(type, WPD_CONTENT_TYPE_FOLDER);
+            const bool functional = IsEqualGUID(type, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT);
+            const bool wanted = same(current, name) || same(original, name);
+            const bool nearRoot = depth >= 3;
+            // Log storage/folder objects and immediate device children, without file names.
+            if (folder || functional || (nearRoot && FAILED(typeStatus))) {
+                wchar_t typeText[40]{};
+                wchar_t formatText[40]{};
+                if (SUCCEEDED(typeStatus)) StringFromGUID2(type, typeText, 40);
+                if (SUCCEEDED(formatStatus)) StringFromGUID2(format, formatText, 40);
+                std::wcout << L"WPD tree depth=" << (4 - depth) << L" name=[" << current
+                    << L"] original=[" << original << L"] type=" << typeText
+                    << L" format=" << formatText << std::endl;
+            }
+            if (wanted) {
+                // This probe only enumerates children. Apple drivers can omit or vary type metadata.
                 found.push_back(id);
-            } else if (IsEqualGUID(type, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT) ||
-                (IsEqualGUID(type, WPD_CONTENT_TYPE_FOLDER) &&
-                    (same(current, L"DCIM") || same(current, L"Internal Storage")))) {
+                continue;
+            }
+            const auto isMonth = [](const std::wstring& value) {
+                return value.size() >= 6 && value.substr(0, 6).find_first_not_of(L"0123456789") == std::wstring::npos;
+            };
+            if (!isMonth(current) && !isMonth(original) &&
+                (functional || folder || nearRoot || FAILED(typeStatus))) {
                 find_wpd_folders(content, props, keys, id.c_str(), name, depth - 1, found);
             }
         }
@@ -159,8 +183,10 @@ static void run_wpd(const std::wstring& deviceId, const std::wstring& folder) {
     auto keys = create<IPortableDeviceKeyCollection>(CLSID_PortableDeviceKeyCollection);
     winrt::check_hresult(keys->Add(WPD_OBJECT_NAME));
     winrt::check_hresult(keys->Add(WPD_OBJECT_CONTENT_TYPE));
+    winrt::check_hresult(keys->Add(WPD_OBJECT_FORMAT));
+    winrt::check_hresult(keys->Add(WPD_OBJECT_ORIGINAL_FILE_NAME));
     std::vector<std::wstring> found;
-    find_wpd_folders(content.Get(), props.Get(), keys.Get(), WPD_DEVICE_OBJECT_ID, folder, 3, found);
+    find_wpd_folders(content.Get(), props.Get(), keys.Get(), WPD_DEVICE_OBJECT_ID, folder, 4, found);
     result(L"WPD locate folder", start, found.size());
     if (found.size() != 1) throw std::runtime_error("Could not uniquely locate the requested WPD folder.");
 
@@ -181,7 +207,6 @@ static void run_wpd(const std::wstring& deviceId, const std::wstring& folder) {
 
     ComPtr<IPortableDevicePropertiesBulk> bulk;
     std::wcout << L"WPD bulk properties interface=" << (SUCCEEDED(props.As(&bulk)) ? L"yes" : L"no") << std::endl;
-    winrt::check_hresult(keys->Add(WPD_OBJECT_ORIGINAL_FILE_NAME));
     winrt::check_hresult(keys->Add(WPD_OBJECT_SIZE));
 
     stage(L"WPD metadata for up to 8 IDs");
