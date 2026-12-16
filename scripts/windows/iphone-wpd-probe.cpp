@@ -3,6 +3,8 @@
 #include <PortableDevice.h>
 #include <wrl/client.h>
 
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Devices.Enumeration.h>
 #include <winrt/Windows.Devices.Portable.h>
 #include <winrt/Windows.Storage.h>
