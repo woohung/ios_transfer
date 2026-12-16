@@ -4,9 +4,9 @@
  * Everything the app runs is already bundled into dist/ by esbuild, so the
  * sources, dev tooling and node_modules are all left out.
  */
-import { packager } from '@electron/packager';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -42,6 +42,22 @@ function bail(err) {
 }
 
 if (!existsSync(wpdHelper)) throw new Error('The Windows WPD helper is missing from build/.');
+
+// A pull can change the packager while node_modules still contains the old ZIP extractor.
+const manifest = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));
+const installedPackager = path.join(root, 'node_modules', '@electron', 'packager', 'package.json');
+const requiredVersion = manifest.devDependencies['@electron/packager'];
+if (!existsSync(installedPackager) ||
+    JSON.parse(readFileSync(installedPackager, 'utf8')).version !== requiredVersion) {
+  const npm = process.env.npm_execpath;
+  if (!npm) throw new Error('Run npm run package to update the packaging dependencies.');
+  console.log('Updating Electron Packager to ' + requiredVersion + '…');
+  execFileSync(process.execPath, [npm, 'install', '--ignore-scripts', '--no-audit', '--no-fund'], {
+    cwd: root,
+    stdio: 'inherit',
+  });
+}
+const { packager } = await import('@electron/packager');
 
 try {
   rmSync(out, { recursive: true, force: true });

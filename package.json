@@ -39,7 +39,7 @@
     "package": "npm run build && node scripts/make-icon.mjs && node scripts/package.mjs"
   },
   "devDependencies": {
-    "@electron/packager": "^18.4.4",
+    "@electron/packager": "20.0.1",
     "@types/node": "^20.11.30",
     "@types/react": "^18.2.66",
     "@types/react-dom": "^18.2.22",

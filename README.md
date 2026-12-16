@@ -71,7 +71,7 @@ npm install
 npm start
 ```
 
-Standalone Windows build (no Node required to run):
+Standalone Windows build (Node.js 22.12 or newer to build):
 
 ```bash
 npm run package
