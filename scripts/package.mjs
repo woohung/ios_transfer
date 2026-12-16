@@ -6,11 +6,12 @@
  */
 import { packager } from '@electron/packager';
 import path from 'node:path';
-import { rmSync } from 'node:fs';
+import { existsSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const out = path.join(root, 'release');
+const wpdHelper = path.join(root, 'dist', 'probe', 'iphone-wpd-probe.exe');
 
 /** Paths kept out of the package, matched against app-relative paths. */
 const IGNORE = [
@@ -54,6 +55,7 @@ const paths = await packager({
   arch: 'x64',
   icon: path.join(root, 'build', 'icon.ico'),
   asar: true,
+  extraResource: existsSync(wpdHelper) ? [wpdHelper] : [],
   overwrite: true,
   prune: true,
   ignore: IGNORE,

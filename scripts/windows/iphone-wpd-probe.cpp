@@ -1,4 +1,7 @@
 #include <windows.h>
+#include <cfgmgr32.h>
+#include <bcrypt.h>
+#include <propvarutil.h>
 #include <PortableDeviceApi.h>
 #include <PortableDevice.h>
 #include <wrl/client.h>
@@ -15,6 +18,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <algorithm>
+#include <cwctype>
+#include <unordered_map>
 
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
@@ -222,7 +228,263 @@ static void run_wpd(const std::wstring& deviceId, const std::wstring& folder) {
     result(L"WPD metadata for up to 8 IDs", start, fetched);
 }
 
+static std::wstring normalize_serial(std::wstring value) {
+    value.erase(std::remove(value.begin(), value.end(), L'-'), value.end());
+    return value;
+}
+
+static bool matches_serial(const DeviceInformation& device, const std::wstring& serial) {
+    const auto props = device.Properties();
+    const auto value = props.TryLookup(L"System.Devices.DeviceInstanceId");
+    auto instance = value ? std::wstring(winrt::unbox_value_or<winrt::hstring>(value, L"").c_str()) : L"";
+    if (instance.empty()) {
+        const std::wstring id(device.Id().c_str());
+        const auto suffix = id.rfind(L"#{");
+        if (id.rfind(L"\\\\?\\", 0) != 0 || suffix == std::wstring::npos) return false;
+        instance = id.substr(4, suffix - 4);
+        std::replace(instance.begin(), instance.end(), L'#', L'\\');
+    }
+
+    for (int level = 0; level != 12; ++level) {
+        const auto separator = instance.rfind(L'\\');
+        if (_wcsnicmp(instance.c_str(), L"USB\\VID_05AC&", 13) == 0 &&
+            separator != std::wstring::npos &&
+            same(normalize_serial(instance.substr(separator + 1)), serial)) return true;
+        DEVINST node{}, parent{};
+        wchar_t id[MAX_DEVICE_ID_LEN]{};
+        if (CM_Locate_DevNodeW(&node, instance.data(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS ||
+            CM_Get_Parent(&parent, node, 0) != CR_SUCCESS ||
+            CM_Get_Device_IDW(parent, id, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) break;
+        instance = id;
+    }
+    return false;
+}
+
+static std::wstring find_device(const std::wstring& serial) {
+    using winrt::Windows::Foundation::Collections::IVector;
+    auto keys = winrt::single_threaded_vector<winrt::hstring>({L"System.Devices.DeviceInstanceId"});
+    const auto devices = DeviceInformation::FindAllAsync(StorageDevice::GetDeviceSelector(), keys).get();
+    std::wstring found;
+    for (const auto& device : devices) {
+        if (!matches_serial(device, serial)) continue;
+        if (!found.empty()) throw std::runtime_error("Several Windows interfaces matched this iPhone.");
+        found = device.Id().c_str();
+    }
+    if (found.empty()) throw std::runtime_error("Windows could not match this iPhone by USB serial.");
+    return found;
+}
+
+static std::wstring from_hex(const std::string& text) {
+    if (text.empty() || text.size() % 2) throw std::runtime_error("Invalid filename.");
+    std::string utf8;
+    for (size_t i = 0; i < text.size(); i += 2)
+        utf8.push_back(static_cast<char>(std::stoul(text.substr(i, 2), nullptr, 16)));
+    return std::wstring(winrt::to_hstring(utf8).c_str());
+}
+
+struct Target {
+    std::wstring name;
+    ULONGLONG size;
+};
+
+static std::wstring lower(std::wstring name) {
+    std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return std::towlower(c); });
+    return name;
+}
+
+static void json_stage(const char* stageName) {
+    std::cout << "{\"stage\":\"" << stageName << "\"}" << std::endl;
+}
+
+static void report(size_t id, const char* error = nullptr) {
+    std::cout << "{\"id\":\"" << id << "\",\"error\":";
+    if (error) std::cout << '"' << error << '"';
+    else std::cout << "null";
+    std::cout << '}' << std::endl;
+}
+
+static std::string hash_resource(IPortableDeviceResources* resources, const std::wstring& id) {
+    ComPtr<IStream> stream;
+    DWORD optimal = 0;
+    winrt::check_hresult(resources->GetStream(id.c_str(), WPD_RESOURCE_DEFAULT, STGM_READ, &optimal,
+        stream.GetAddressOf()));
+    struct Hash {
+        BCRYPT_ALG_HANDLE alg{};
+        BCRYPT_HASH_HANDLE hash{};
+        ~Hash() {
+            if (hash) BCryptDestroyHash(hash);
+            if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+        }
+    } crypto;
+    const auto check = [](NTSTATUS status) {
+        if (status < 0) throw std::runtime_error("Windows SHA-256 failed.");
+    };
+    check(BCryptOpenAlgorithmProvider(&crypto.alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0));
+    check(BCryptCreateHash(crypto.alg, &crypto.hash, nullptr, 0, nullptr, 0, 0));
+    std::vector<UCHAR> buffer(std::max(64UL * 1024, std::min(optimal, 4UL * 1024 * 1024)));
+    for (;;) {
+        ULONG read = 0;
+        winrt::check_hresult(stream->Read(buffer.data(), static_cast<ULONG>(buffer.size()), &read));
+        if (!read) break;
+        check(BCryptHashData(crypto.hash, buffer.data(), read, 0));
+    }
+    UCHAR digest[32]{};
+    check(BCryptFinishHash(crypto.hash, digest, sizeof(digest), 0));
+    std::string hash;
+    for (auto byte : digest) {
+        const char* hex = "0123456789abcdef";
+        hash += hex[byte >> 4];
+        hash += hex[byte & 15];
+    }
+    return hash;
+}
+
+static void delete_id(IPortableDeviceContent* content, const std::wstring& id) {
+    auto ids = create<IPortableDevicePropVariantCollection>(CLSID_PortableDevicePropVariantCollection);
+    PROPVARIANT value{};
+    winrt::check_hresult(InitPropVariantFromString(id.c_str(), &value));
+    const auto added = ids->Add(&value);
+    PropVariantClear(&value);
+    winrt::check_hresult(added);
+    ComPtr<IPortableDevicePropVariantCollection> results;
+    const auto status = content->Delete(PORTABLE_DEVICE_DELETE_NO_RECURSION, ids.Get(), results.GetAddressOf());
+    winrt::check_hresult(status);
+    if (status != S_OK) throw std::runtime_error("Windows did not confirm deletion.");
+    if (results) {
+        DWORD count = 0;
+        winrt::check_hresult(results->GetCount(&count));
+        if (count != 1) throw std::runtime_error("Windows returned an unexpected deletion result.");
+        PROPVARIANT result{};
+        winrt::check_hresult(results->GetAt(0, &result));
+        const bool success = result.vt == VT_ERROR && result.scode == S_OK;
+        PropVariantClear(&result);
+        if (!success) throw std::runtime_error("Windows did not confirm deletion.");
+    }
+}
+
+struct Candidate {
+    std::wstring id;
+    ULONGLONG size;
+};
+
+using Index = std::unordered_map<std::wstring, std::vector<Candidate>>;
+
+static void index_folder(IPortableDeviceContent* content, IPortableDeviceProperties* properties,
+    IPortableDeviceKeyCollection* keys, const wchar_t* parent, Index& index, int depth) {
+    json_stage("listing camera objects through WPD");
+    auto list = children(content, parent);
+    for (;;) {
+        const auto page = next(list.Get(), 64);
+        if (page.empty()) break;
+        json_stage("reading camera object metadata through WPD");
+        for (const auto& id : page) {
+            ComPtr<IPortableDeviceValues> values;
+            winrt::check_hresult(properties->GetValues(id.c_str(), keys, values.GetAddressOf()));
+            GUID type{};
+            winrt::check_hresult(values->GetGuidValue(WPD_OBJECT_CONTENT_TYPE, &type));
+            if (IsEqualGUID(type, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT) ||
+                IsEqualGUID(type, WPD_CONTENT_TYPE_FOLDER)) {
+                if (depth == 0) throw std::runtime_error("Windows returned an unexpected camera folder depth.");
+                index_folder(content, properties, keys, id.c_str(), index, depth - 1);
+                continue;
+            }
+
+            auto name = lower(read_string(values.Get(), WPD_OBJECT_ORIGINAL_FILE_NAME));
+            if (name.empty()) name = lower(read_string(values.Get(), WPD_OBJECT_NAME));
+            auto found = index.find(name);
+            if (found == index.end()) continue;
+            ULONGLONG size{};
+            winrt::check_hresult(values->GetUnsignedLargeIntegerValue(WPD_OBJECT_SIZE, &size));
+            found->second.push_back({id, size});
+        }
+    }
+}
+
+static void run_delete(const std::wstring& serial) {
+    if (serial.empty() || serial.find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos)
+        throw std::runtime_error("Invalid iPhone serial.");
+    std::vector<Target> targets;
+    Index index;
+    for (std::string line; std::getline(std::cin, line) && !line.empty();) {
+        const auto tab = line.find('\t');
+        if (tab == std::string::npos) throw std::runtime_error("Invalid delete request.");
+        const auto name = lower(from_hex(line.substr(0, tab)));
+        const auto size = std::stoull(line.substr(tab + 1));
+        targets.push_back({name, size});
+        index.try_emplace(name);
+    }
+    if (targets.empty()) return;
+
+    json_stage("finding the iPhone in Windows");
+    const auto deviceId = find_device(serial);
+    auto device = create<IPortableDevice>(CLSID_PortableDeviceFTM);
+    auto client = create<IPortableDeviceValues>(CLSID_PortableDeviceValues);
+    winrt::check_hresult(client->SetUnsignedIntegerValue(WPD_CLIENT_DESIRED_ACCESS, GENERIC_READ | GENERIC_WRITE));
+    winrt::check_hresult(device->Open(deviceId.c_str(), client.Get()));
+    ComPtr<IPortableDeviceContent> content;
+    winrt::check_hresult(device->Content(content.GetAddressOf()));
+    ComPtr<IPortableDeviceProperties> props;
+    winrt::check_hresult(content->Properties(props.GetAddressOf()));
+    ComPtr<IPortableDeviceResources> resources;
+    winrt::check_hresult(content->Transfer(resources.GetAddressOf()));
+    auto keys = create<IPortableDeviceKeyCollection>(CLSID_PortableDeviceKeyCollection);
+    for (const auto& key : {WPD_OBJECT_CONTENT_TYPE, WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_NAME, WPD_OBJECT_SIZE})
+        winrt::check_hresult(keys->Add(key));
+    index_folder(content.Get(), props.Get(), keys.Get(), WPD_DEVICE_OBJECT_ID, index, 3);
+
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const auto& target = targets[i];
+        auto& candidates = index.at(target.name);
+        if (std::none_of(candidates.begin(), candidates.end(),
+            [&](const auto& item) { return item.size == target.size; })) {
+            report(i, "Windows did not expose an original with this name and size.");
+            continue;
+        }
+        std::cout << "{\"hashId\":\"" << i << "\"}" << std::endl;
+        std::string hash;
+        if (!std::getline(std::cin, hash)) return;
+        if (hash.size() != 64 || hash.find_first_not_of("0123456789abcdef") != std::string::npos) {
+            report(i, "The original could not be verified.");
+            continue;
+        }
+        try {
+            json_stage("reading the matching file through WPD");
+            std::vector<std::wstring> matched;
+            for (const auto& candidate : candidates)
+                if (candidate.size == target.size && hash_resource(resources.Get(), candidate.id) == hash)
+                    matched.push_back(candidate.id);
+            if (matched.size() != 1) {
+                report(i, "Windows could not verify a unique copy of this original.");
+                continue;
+            }
+            json_stage("deleting the verified object through WPD");
+            delete_id(content.Get(), matched.front());
+            report(i);
+            candidates.erase(std::remove_if(candidates.begin(), candidates.end(),
+                [&](const auto& candidate) { return candidate.id == matched.front(); }), candidates.end());
+        } catch (const winrt::hresult_error& error) {
+            std::cout << "{\"id\":\"" << i << "\",\"error\":\"Windows WPD returned HRESULT 0x"
+                      << std::hex << static_cast<unsigned long>(error.code()) << std::dec << ".\"}" << std::endl;
+        } catch (const std::exception&) {
+            report(i, "Windows did not confirm verification or deletion.");
+        }
+    }
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 3 && same(argv[1], L"delete")) {
+        try {
+            winrt::init_apartment();
+            run_delete(argv[2]);
+            return 0;
+        } catch (const winrt::hresult_error& error) {
+            std::cout << "{\"error\":\"Windows WPD returned HRESULT 0x" << std::hex
+                      << static_cast<unsigned long>(error.code()) << ".\"}" << std::endl;
+        } catch (const std::exception&) {
+            std::cout << "{\"error\":\"Windows could not enumerate or match the connected iPhone.\"}" << std::endl;
+        }
+        return 1;
+    }
     if (argc != 3 || (!same(argv[1], L"winrt") && !same(argv[1], L"wpd"))) {
         std::cerr << "Usage: iphone-wpd-probe.exe winrt|wpd CAMERA_FOLDER\n";
         return 2;

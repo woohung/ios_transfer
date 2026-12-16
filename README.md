@@ -35,7 +35,7 @@ Windows talks to an iPhone as **MTP** by default. MTP is fine for a handful of f
 - Resume: already-copied files are skipped
 - “Keep both” when iPhone names wrap past `IMG_9999`
 - Warns if the destination disk is too small
-- Delete over USB through Windows Portable Devices, behind a typed confirmation. The app compares the original file contents before deleting and skips ambiguous matches. For items unavailable over USB, use Photos on the iPhone.
+- Delete over USB through Windows Portable Devices, behind a typed confirmation. The app compares the original file contents before deleting and skips ambiguous matches. When running from source, place the Windows helper from the [diagnostic build](https://github.com/woohung/ios_transfer/actions/workflows/iphone-wpd-probe.yml) at `dist/probe/iphone-wpd-probe.exe` before starting or packaging the app.
 
 ## iMazing, iTunes, and Explorer
 

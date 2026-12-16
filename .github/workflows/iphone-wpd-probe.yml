@@ -19,7 +19,7 @@ jobs:
           New-Item -ItemType Directory -Path dist/probe | Out-Null
           Push-Location dist/probe
           try {
-              cl.exe /nologo /std:c++17 /EHsc /W4 /MT ../../scripts/windows/iphone-wpd-probe.cpp /Fe:iphone-wpd-probe.exe /link windowsapp.lib PortableDeviceGUIDs.lib ole32.lib
+              cl.exe /nologo /std:c++17 /EHsc /W4 /MT ../../scripts/windows/iphone-wpd-probe.cpp /Fe:iphone-wpd-probe.exe /link windowsapp.lib PortableDeviceGUIDs.lib ole32.lib cfgmgr32.lib bcrypt.lib propsys.lib
               if ($LASTEXITCODE -ne 0) { throw "Probe build failed (exit $LASTEXITCODE)." }
               Copy-Item ../../scripts/windows/iphone-wpd-probe.ps1 .
           } finally {

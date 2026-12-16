@@ -34,7 +34,7 @@ if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
 
     Push-Location $work
     try {
-        & $compiler.Source /nologo /std:c++17 /EHsc /W4 $source /Fe:iphone-wpd-probe.exe /link windowsapp.lib PortableDeviceGUIDs.lib ole32.lib
+        & $compiler.Source /nologo /std:c++17 /EHsc /W4 $source /Fe:iphone-wpd-probe.exe /link windowsapp.lib PortableDeviceGUIDs.lib ole32.lib cfgmgr32.lib bcrypt.lib propsys.lib
         if ($LASTEXITCODE -ne 0) { throw "Probe build failed (exit $LASTEXITCODE)." }
     } finally {
         Pop-Location
