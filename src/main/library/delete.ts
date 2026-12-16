@@ -98,7 +98,7 @@ function Get-CameraFiles($folder, [int]$depth, $names) {
   Write-Stage ('listing files in ' + $folder.Name)
   $files = Wait-Operation ($folder.GetFilesAsync()) $fileList
   foreach ($file in $files) {
-    if ($names.ContainsKey($file.Name)) { @{ folder = $folder.Name; file = $file } }
+    if ($names.ContainsKey($file.Name)) { $file }
   }
 }
 
@@ -119,36 +119,34 @@ $byName = @{}
 foreach ($asset in $request.assets) {
   $byName[$asset.name] = [System.Collections.Generic.List[object]]::new()
 }
-foreach ($entry in (Get-CameraFiles $root 3 $byName)) {
-  $byName[$entry.file.Name].Add($entry)
+foreach ($file in (Get-CameraFiles $root 3 $byName)) {
+  $byName[$file.Name].Add($file)
 }
 
 foreach ($asset in $request.assets) {
   $message = $null
   try {
     Write-Stage ('checking the size of ' + $asset.name)
-    $sameSize = @(foreach ($entry in $byName[$asset.name]) {
-      $properties = Wait-Operation ($entry.file.GetBasicPropertiesAsync()) $propertiesType
-      if ($properties.Size -eq $asset.size) { $entry }
+    $sameSize = @(foreach ($file in $byName[$asset.name]) {
+      $properties = Wait-Operation ($file.GetBasicPropertiesAsync()) $propertiesType
+      if ($properties.Size -eq $asset.size) { $file }
     })
     if ($sameSize.Count -eq 0) {
       throw 'Windows did not expose an original with this name and size. Check the iPhone transfer format or delete the item in Photos.'
     }
 
-    $matched = @($sameSize | Where-Object { $_.folder -eq $asset.folder })
+    [Console]::WriteLine((@{ hashId = $asset.id } | ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+    $reply = [Console]::ReadLine() | ConvertFrom-Json
+    if ($reply.error) { throw $reply.error }
+    if ($reply.hash -notmatch '^[0-9a-f]{64}$') { throw 'The original could not be verified.' }
+    $matched = @($sameSize | Where-Object { (Get-FileHashHex $_) -eq $reply.hash })
     if ($matched.Count -ne 1) {
-      [Console]::WriteLine((@{ hashId = $asset.id } | ConvertTo-Json -Compress))
-      [Console]::Out.Flush()
-      $reply = [Console]::ReadLine() | ConvertFrom-Json
-      if ($reply.error) { throw $reply.error }
-      $matched = @($sameSize | Where-Object { (Get-FileHashHex $_.file) -eq $reply.hash })
-      if ($matched.Count -ne 1) {
-        throw 'Windows could not verify a unique copy of this original. Delete the item in Photos on the iPhone.'
-      }
+      throw 'Windows could not verify a unique copy of this original. Delete the item in Photos on the iPhone.'
     }
 
     Write-Stage ('deleting ' + $asset.name + ' through Windows')
-    $task = $asAction.Invoke($null, @($matched[0].file.DeleteAsync($permanent)))
+    $task = $asAction.Invoke($null, @($matched[0].DeleteAsync($permanent)))
     [void]$task.GetAwaiter().GetResult()
     [void]$byName[$asset.name].Remove($matched[0])
   } catch {
@@ -165,7 +163,7 @@ interface DeleteResult {
 
 export async function deleteFromPhotos(
   udid: string,
-  assets: Array<Pick<Asset, 'id' | 'folder' | 'name' | 'size'>>,
+  assets: Array<Pick<Asset, 'id' | 'name' | 'size'>>,
   hashOriginal: (id: string, signal: AbortSignal) => Promise<string>,
 ): Promise<DeleteResult[]> {
   if (process.platform !== 'win32') {

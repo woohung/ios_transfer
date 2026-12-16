@@ -432,7 +432,7 @@ function registerIpc(): void {
           targets,
           async (afc, asset) => {
             const { size } = await afc.stat('/DCIM/' + asset.id);
-            return { id: asset.id, folder: asset.folder, name: asset.name, size };
+            return { id: asset.id, name: asset.name, size };
           },
           {
             signal: deadline,
