@@ -34,6 +34,11 @@ $asOperation = $methods | Where-Object {
 $asAction = $methods | Where-Object {
   $_.Name -eq 'AsTask' -and -not $_.IsGenericMethod -and $_.GetParameters().Count -eq 1
 }
+function Write-Stage([string]$stage) {
+  [Console]::WriteLine((@{ stage = $stage } | ConvertTo-Json -Compress))
+  [Console]::Out.Flush()
+}
+
 function Wait-Operation($operation, [Type]$type) {
   $task = $asOperation.MakeGenericMethod($type).Invoke($null, @($operation))
   return ,($task.GetAwaiter().GetResult())
@@ -61,6 +66,7 @@ function Test-AppleDevice($device, [string]$serial) {
 }
 
 $request = [Console]::ReadLine() | ConvertFrom-Json
+Write-Stage 'finding the iPhone in Windows'
 $serial = $request.udid.Replace('-', '')
 $selector = $storage::GetDeviceSelector()
 $attached = Wait-Operation ($devices::FindAllAsync($selector, [string[]]@('System.Devices.DeviceInstanceId'))) $collection
@@ -71,22 +77,30 @@ if ($matchingDevices.Count -ne 1) {
   throw 'Windows could not uniquely match the connected iPhone. Unlock it, reconnect it by USB, and check that it appears in File Explorer.'
 }
 
+Write-Stage 'opening iPhone storage'
 $root = $storage::FromId($matchingDevices[0].Id)
 
 # Windows can expose localized storage names and date-based camera folders.
 # Enumerate the hierarchy instead of using AFC folder names as Windows paths.
 function Get-CameraFiles($folder, [int]$depth, $names) {
+  if ($depth -gt 0) {
+    Write-Stage ('listing folders in ' + $folder.Name)
+    $children = Wait-Operation ($folder.GetFoldersAsync()) $folderList
+    if ($children.Count -gt 0) {
+      foreach ($child in $children) { Get-CameraFiles $child ($depth - 1) $names }
+      return
+    }
+  }
+
+  Write-Stage ('listing files in ' + $folder.Name)
   $files = Wait-Operation ($folder.GetFilesAsync()) $fileList
   foreach ($file in $files) {
     if ($names.ContainsKey($file.Name)) { @{ folder = $folder.Name; file = $file } }
   }
-  if ($depth -gt 0) {
-    $children = Wait-Operation ($folder.GetFoldersAsync()) $folderList
-    foreach ($child in $children) { Get-CameraFiles $child ($depth - 1) $names }
-  }
 }
 
 function Get-FileHashHex($file) {
+  Write-Stage ('reading ' + $file.Name + ' through Windows')
   $randomAccess = Wait-Operation ($file.OpenReadAsync()) $streamType
   $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($randomAccess)
   $sha = [Security.Cryptography.SHA256]::Create()
@@ -109,6 +123,7 @@ foreach ($entry in (Get-CameraFiles $root 3 $byName)) {
 foreach ($asset in $request.assets) {
   $message = $null
   try {
+    Write-Stage ('checking the size of ' + $asset.name)
     $sameSize = @(foreach ($entry in $byName[$asset.name]) {
       $properties = Wait-Operation ($entry.file.GetBasicPropertiesAsync()) $propertiesType
       if ($properties.Size -eq $asset.size) { $entry }
@@ -120,6 +135,7 @@ foreach ($asset in $request.assets) {
     $matched = @($sameSize | Where-Object { $_.folder -eq $asset.folder })
     if ($matched.Count -ne 1) {
       [Console]::WriteLine((@{ hashId = $asset.id } | ConvertTo-Json -Compress))
+      [Console]::Out.Flush()
       $reply = [Console]::ReadLine() | ConvertFrom-Json
       if ($reply.error) { throw $reply.error }
       $matched = @($sameSize | Where-Object { (Get-FileHashHex $_.file) -eq $reply.hash })
@@ -128,6 +144,7 @@ foreach ($asset in $request.assets) {
       }
     }
 
+    Write-Stage ('deleting ' + $asset.name + ' through Windows')
     $task = $asAction.Invoke($null, @($matched[0].file.DeleteAsync($permanent)))
     [void]$task.GetAwaiter().GetResult()
     [void]$byName[$asset.name].Remove($matched[0])
@@ -146,7 +163,7 @@ interface DeleteResult {
 export async function deleteFromPhotos(
   udid: string,
   assets: Array<Pick<Asset, 'id' | 'folder' | 'name' | 'size'>>,
-  hashOriginal: (id: string) => Promise<string>,
+  hashOriginal: (id: string, signal: AbortSignal) => Promise<string>,
 ): Promise<DeleteResult[]> {
   if (process.platform !== 'win32') {
     throw new Error('Deleting from this app requires Windows. You can delete items in Photos on the iPhone.');
@@ -163,26 +180,47 @@ export async function deleteFromPhotos(
   child.stderr.resume();
   // A stopped helper can close its input before Node finishes writing.
   child.stdin.on('error', () => {});
-  const closed = once(child, 'close');
+  const abort = new AbortController();
+  const closed = once(child, 'close').finally(() => abort.abort());
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const reported = new Map<string, DeleteResult>();
   let message = 'Windows did not confirm deletion. Check Photos on the iPhone.';
+  let timeout: NodeJS.Timeout;
+  function waitFor(stage: string, milliseconds = 30_000): void {
+    clearTimeout(timeout);
+    timeout = setTimeout(() => {
+      message = 'Timed out while ' + stage + '. Check Photos on the unlocked iPhone before retrying.';
+      child.kill();
+    }, milliseconds);
+  }
+
+  waitFor('starting the Windows deletion helper');
   await Promise.all([
     closed,
     (async () => {
-      child.stdin.write(JSON.stringify({ udid, assets }) + '\n');
+      child.stdin.write(JSON.stringify({ udid, assets }) + '\r\n');
       for await (const line of lines) {
         if (!line.trim()) continue;
-        const result = JSON.parse(line) as { id?: string; hashId?: string; error: string | null };
-        if (result.hashId) {
+        const result = JSON.parse(line) as { id?: string; hashId?: string; stage?: string; error: string | null };
+        if (result.stage) {
+          waitFor(result.stage, result.stage.startsWith('reading ') ? 120_000 : 30_000);
+        } else if (result.hashId) {
+          waitFor('reading ' + result.hashId + ' through AFC', 120_000);
           let reply: { hash: string } | { error: string };
           try {
-            reply = { hash: await hashOriginal(result.hashId) };
+            const hash = await Promise.race([
+              hashOriginal(result.hashId, abort.signal),
+              closed.then(() => { throw new Error('The Windows helper stopped.'); }),
+            ]);
+            reply = { hash };
           } catch (err) {
             reply = { error: (err as Error).message };
           }
-          child.stdin.write(JSON.stringify(reply) + '\n');
+          if (abort.signal.aborted) break;
+          waitFor('waiting for Windows to verify ' + result.hashId);
+          child.stdin.write(JSON.stringify(reply) + '\r\n');
         } else if (result.id) {
+          waitFor('waiting for the next Windows result');
           reported.set(result.id, { id: result.id, error: result.error });
         } else if (result.error) {
           message = result.error;
@@ -190,6 +228,7 @@ export async function deleteFromPhotos(
       }
     })(),
   ]).finally(() => {
+    clearTimeout(timeout);
     lines.close();
     if (child.exitCode === null) child.kill();
   });

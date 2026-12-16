@@ -426,14 +426,23 @@ function registerIpc(): void {
     deleting = true;
     try {
       const errors: Array<{ name: string; message: string }> = [];
-      const checked = await device.pool.map(
-        targets,
-        async (afc, asset) => {
-          const { size } = await afc.stat('/DCIM/' + asset.id);
-          return { id: asset.id, folder: asset.folder, name: asset.name, size };
-        },
-        { onError: (asset, _i, err) => errors.push({ name: asset.id, message: (err as Error).message }) },
-      );
+      const deadline = AbortSignal.timeout(30_000);
+      const checked = await Promise.race([
+        device.pool.map(
+          targets,
+          async (afc, asset) => {
+            const { size } = await afc.stat('/DCIM/' + asset.id);
+            return { id: asset.id, folder: asset.folder, name: asset.name, size };
+          },
+          {
+            signal: deadline,
+            onError: (asset, _i, err) => errors.push({ name: asset.id, message: (err as Error).message }),
+          },
+        ),
+        once(deadline, 'abort').then(() => {
+          throw new Error('Timed out checking the originals on the iPhone. Unlock it and reconnect by USB.');
+        }),
+      ]);
       if (session !== device) throw new Error('The iPhone disconnected.');
       const candidates = checked.filter((asset) => asset !== undefined);
       const names = new Map<string, number>();
@@ -442,7 +451,7 @@ function registerIpc(): void {
         names.set(name, (names.get(name) ?? 0) + 1);
       }
       const byId = new Map(candidates.map((asset) => [asset.id, asset]));
-      const results = candidates.length ? await deleteFromPhotos(device.info.udid, candidates, async (id) => {
+      const results = candidates.length ? await deleteFromPhotos(device.info.udid, candidates, async (id, signal) => {
         const asset = byId.get(id);
         if (!asset || session !== device) throw new Error('The iPhone or original is no longer available.');
         if (names.get(asset.name.toLowerCase()) !== 1) {
@@ -451,7 +460,7 @@ function registerIpc(): void {
         const hash = createHash('sha256');
         const size = await device.pool.run((afc) => afc.streamFile('/DCIM/' + id, (chunk) => {
           hash.update(chunk);
-        }));
+        }, { signal }));
         if (size !== asset.size) throw new Error('The original changed while it was being verified.');
         return hash.digest('hex');
       }) : [];
