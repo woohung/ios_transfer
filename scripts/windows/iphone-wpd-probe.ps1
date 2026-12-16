@@ -8,7 +8,20 @@ param(
 $ErrorActionPreference = 'Stop'
 $compiler = Get-Command cl.exe -ErrorAction SilentlyContinue
 if (-not $compiler) {
-    throw 'Run this script from an x64 Developer PowerShell with Visual Studio Build Tools and the Windows SDK.'
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installerswhere.exe'
+    $install = if (Test-Path -LiteralPath $vswhere) {
+        & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    }
+    if ($install) {
+        $devShell = Join-Path $install 'Common7\Tools\Launch-VsDevShell.ps1'
+        if (Test-Path -LiteralPath $devShell) {
+            & $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+            $compiler = Get-Command cl.exe -ErrorAction SilentlyContinue
+        }
+    }
+    if (-not $compiler) {
+        throw 'MSVC compiler (cl.exe) is unavailable. In Visual Studio Installer, install Desktop development with C++ and a Windows SDK. Then retry this command, or use the x64 Native Tools Command Prompt.'
+    }
 }
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ('iphone-wpd-probe-' + [guid]::NewGuid())
