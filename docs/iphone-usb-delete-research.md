@@ -23,7 +23,9 @@
 
 ## Запуск диагностики на Windows
 
-Понадобятся Visual Studio Build Tools с компонентом **Desktop development with C++** и Windows SDK с заголовками C++/WinRT. Подключите один разблокированный iPhone и закройте iOS Transfer. Из корня репозитория в Windows PowerShell выполните команду ниже. Скрипт найдёт установленные Build Tools через Visual Studio Installer.
+Готовая сборка доступна после запуска [Build iPhone USB diagnostic](https://github.com/woohung/ios_transfer/actions/workflows/iphone-wpd-probe.yml). Скачайте и распакуйте архив `iphone-wpd-probe-win-x64` из раздела **Artifacts**. Запустите команду ниже из распакованной папки с путём `.\iphone-wpd-probe.ps1`. В этом случае Visual Studio на компьютере с iPhone не требуется.
+
+Для самостоятельной сборки из репозитория понадобятся Visual Studio Build Tools с компонентом **Desktop development with C++** и Windows SDK с заголовками C++/WinRT. Подключите один разблокированный iPhone и закройте iOS Transfer. Из корня репозитория в Windows PowerShell выполните команду ниже. Скрипт найдёт установленные Build Tools через Visual Studio Installer.
 
 ```powershell
 .\scripts\windows\iphone-wpd-probe.ps1 -Folder 202601_a
