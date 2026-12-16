@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu, protocol, shell } from 'elec
 import path from 'node:path';
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { DeviceMonitor, listDevices, UsbmuxError } from './device/usbmux';
 import { DeviceSession, findAttachedDevice } from './device/session';
@@ -435,7 +436,25 @@ function registerIpc(): void {
       );
       if (session !== device) throw new Error('The iPhone disconnected.');
       const candidates = checked.filter((asset) => asset !== undefined);
-      const results = candidates.length ? await deleteFromPhotos(device.info.udid, candidates) : [];
+      const names = new Map<string, number>();
+      for (const asset of assets) {
+        const name = asset.name.toLowerCase();
+        names.set(name, (names.get(name) ?? 0) + 1);
+      }
+      const byId = new Map(candidates.map((asset) => [asset.id, asset]));
+      const results = candidates.length ? await deleteFromPhotos(device.info.udid, candidates, async (id) => {
+        const asset = byId.get(id);
+        if (!asset || session !== device) throw new Error('The iPhone or original is no longer available.');
+        if (names.get(asset.name.toLowerCase()) !== 1) {
+          throw new Error('Several iPhone originals share this filename. Delete the item in Photos on the iPhone.');
+        }
+        const hash = createHash('sha256');
+        const size = await device.pool.run((afc) => afc.streamFile('/DCIM/' + id, (chunk) => {
+          hash.update(chunk);
+        }));
+        if (size !== asset.size) throw new Error('The original changed while it was being verified.');
+        return hash.digest('hex');
+      }) : [];
       const deleted = new Set<string>();
       for (const { id, error } of results) {
         if (error === null) deleted.add(id);

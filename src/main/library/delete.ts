@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
 import type { Asset } from '../../shared/types';
 
 // Windows PowerShell projects WinRT async operations through AsTask.
@@ -18,6 +20,10 @@ $collection = [Windows.Devices.Enumeration.DeviceInformationCollection, Windows.
 $folderType = [Windows.Storage.StorageFolder, Windows.Storage, ContentType=WindowsRuntime]
 $fileType = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
 $propertiesType = [Windows.Storage.FileProperties.BasicProperties, Windows.Storage, ContentType=WindowsRuntime]
+$streamType = [Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windows.Storage.Streams, ContentType=WindowsRuntime]
+$listType = [System.Collections.Generic.IReadOnlyList[object]].GetGenericTypeDefinition()
+$folderList = $listType.MakeGenericType($folderType)
+$fileList = $listType.MakeGenericType($fileType)
 $permanent = [Windows.Storage.StorageDeleteOption, Windows.Storage, ContentType=WindowsRuntime]::PermanentDelete
 
 $methods = [System.WindowsRuntimeSystemExtensions].GetMethods()
@@ -66,29 +72,65 @@ if ($matchingDevices.Count -ne 1) {
 }
 
 $root = $storage::FromId($matchingDevices[0].Id)
-# Depending on the driver, the storage root itself can be Internal Storage.
-foreach ($name in @('Internal Storage', 'DCIM')) {
-  try {
-    $root = Wait-Operation ($root.GetFolderAsync($name)) $folderType
-  } catch {
-    # Exact camera-folder lookup below also handles providers without these wrappers.
+
+# Windows can expose localized storage names and date-based camera folders.
+# Enumerate the hierarchy instead of using AFC folder names as Windows paths.
+function Get-CameraFiles($folder, [int]$depth, $names) {
+  $files = Wait-Operation ($folder.GetFilesAsync()) $fileList
+  foreach ($file in $files) {
+    if ($names.ContainsKey($file.Name)) { @{ folder = $folder.Name; file = $file } }
+  }
+  if ($depth -gt 0) {
+    $children = Wait-Operation ($folder.GetFoldersAsync()) $folderList
+    foreach ($child in $children) { Get-CameraFiles $child ($depth - 1) $names }
   }
 }
 
-$folders = @{}
+function Get-FileHashHex($file) {
+  $randomAccess = Wait-Operation ($file.OpenReadAsync()) $streamType
+  $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($randomAccess)
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    return [BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '')
+  } finally {
+    $stream.Dispose()
+    $sha.Dispose()
+  }
+}
+
+$byName = @{}
+foreach ($asset in $request.assets) {
+  $byName[$asset.name] = [System.Collections.Generic.List[object]]::new()
+}
+foreach ($entry in (Get-CameraFiles $root 3 $byName)) {
+  $byName[$entry.file.Name].Add($entry)
+}
+
 foreach ($asset in $request.assets) {
   $message = $null
   try {
-    if (-not $folders.ContainsKey($asset.folder)) {
-      $folders[$asset.folder] = Wait-Operation ($root.GetFolderAsync($asset.folder)) $folderType
+    $sameSize = @(foreach ($entry in $byName[$asset.name]) {
+      $properties = Wait-Operation ($entry.file.GetBasicPropertiesAsync()) $propertiesType
+      if ($properties.Size -eq $asset.size) { $entry }
+    })
+    if ($sameSize.Count -eq 0) {
+      throw 'Windows did not expose an original with this name and size. Check the iPhone transfer format or delete the item in Photos.'
     }
-    $file = Wait-Operation ($folders[$asset.folder].GetFileAsync($asset.name)) $fileType
-    $properties = Wait-Operation ($file.GetBasicPropertiesAsync()) $propertiesType
-    if ($properties.Size -ne $asset.size) {
-      throw 'Windows reports a different file size. Check the iPhone transfer format and refresh the library.'
+
+    $matched = @($sameSize | Where-Object { $_.folder -eq $asset.folder })
+    if ($matched.Count -ne 1) {
+      [Console]::WriteLine((@{ hashId = $asset.id } | ConvertTo-Json -Compress))
+      $reply = [Console]::ReadLine() | ConvertFrom-Json
+      if ($reply.error) { throw $reply.error }
+      $matched = @($sameSize | Where-Object { (Get-FileHashHex $_.file) -eq $reply.hash })
+      if ($matched.Count -ne 1) {
+        throw 'Windows could not verify a unique copy of this original. Delete the item in Photos on the iPhone.'
+      }
     }
-    $task = $asAction.Invoke($null, @($file.DeleteAsync($permanent)))
+
+    $task = $asAction.Invoke($null, @($matched[0].file.DeleteAsync($permanent)))
     [void]$task.GetAwaiter().GetResult()
+    [void]$byName[$asset.name].Remove($matched[0])
   } catch {
     $message = $_.Exception.GetBaseException().Message
   }
@@ -104,6 +146,7 @@ interface DeleteResult {
 export async function deleteFromPhotos(
   udid: string,
   assets: Array<Pick<Asset, 'id' | 'folder' | 'name' | 'size'>>,
+  hashOriginal: (id: string) => Promise<string>,
 ): Promise<DeleteResult[]> {
   if (process.platform !== 'win32') {
     throw new Error('Deleting from this app requires Windows. You can delete items in Photos on the iPhone.');
@@ -117,26 +160,39 @@ export async function deleteFromPhotos(
     ],
     { windowsHide: true },
   );
-  const stdout = await new Promise<string>((resolve, reject) => {
-    let stdout = '';
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
-    child.stderr.resume();
-    child.on('error', reject);
-    child.on('close', () => resolve(stdout));
-    child.stdin.on('error', (err: NodeJS.ErrnoException) => {
-      if (err.code !== 'EPIPE') reject(err);
-    });
-    child.stdin.end(JSON.stringify({ udid, assets }) + '\n');
-  });
-
-  // Keep confirmed results even if the helper exits partway through a batch.
+  child.stderr.resume();
+  // A stopped helper can close its input before Node finishes writing.
+  child.stdin.on('error', () => {});
+  const closed = once(child, 'close');
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const reported = new Map<string, DeleteResult>();
   let message = 'Windows did not confirm deletion. Check Photos on the iPhone.';
-  for (const line of stdout.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const result = JSON.parse(line) as { id?: string; error: string | null };
-    if (result.id) reported.set(result.id, { id: result.id, error: result.error });
-    else if (result.error) message = result.error;
-  }
+  await Promise.all([
+    closed,
+    (async () => {
+      child.stdin.write(JSON.stringify({ udid, assets }) + '\n');
+      for await (const line of lines) {
+        if (!line.trim()) continue;
+        const result = JSON.parse(line) as { id?: string; hashId?: string; error: string | null };
+        if (result.hashId) {
+          let reply: { hash: string } | { error: string };
+          try {
+            reply = { hash: await hashOriginal(result.hashId) };
+          } catch (err) {
+            reply = { error: (err as Error).message };
+          }
+          child.stdin.write(JSON.stringify(reply) + '\n');
+        } else if (result.id) {
+          reported.set(result.id, { id: result.id, error: result.error });
+        } else if (result.error) {
+          message = result.error;
+        }
+      }
+    })(),
+  ]).finally(() => {
+    lines.close();
+    if (child.exitCode === null) child.kill();
+  });
+
   return assets.map(({ id }) => reported.get(id) ?? { id, error: message });
 }
